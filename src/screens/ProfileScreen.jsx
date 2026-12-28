@@ -79,7 +79,7 @@ const ProfileScreen = ({ navigation }) => {
     try {
       await axios.post(
         `${API_URL}/user/add`,
-        { contactEmail: contactEmail.trim() },
+        { email: contactEmail.trim() },
         { headers: { Authorization: `Bearer ${authUser?.token}` } }
       );
       Toast.show({ type: 'success', text1: 'Contact added successfully' });
