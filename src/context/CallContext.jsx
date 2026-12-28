@@ -22,6 +22,7 @@ import {
 const CallContext = createContext();
 
 export const MAX_CALL_PARTICIPANTS = 6;
+const UNANSWERED_CALL_TIMEOUT_MS = 60 * 1000;
 export const useCall = () => useContext(CallContext);
 
 const ICE_SERVERS = {
@@ -33,13 +34,14 @@ const ICE_SERVERS = {
 };
 
 export const CallProvider = ({ children }) => {
-  const { socket } = useSocketContext();
+  const { socket, onlineUsers } = useSocketContext();
   const [authUser] = useAuth();
   const { addCallHistory } = useConversation();
 
   // Call states
   const [call, setCall] = useState({});
   const [isCalling, setIsCalling] = useState(false);
+  const [callStatus, setCallStatus] = useState(null); // 'calling' | 'ringing' | null
   const [callAccepted, setCallAccepted] = useState(false);
   const [callEnded, setCallEnded] = useState(false);
   const [callType, setCallType] = useState('audio'); // 'audio' | 'video'
@@ -69,6 +71,58 @@ export const CallProvider = ({ children }) => {
   const targetUserRef = useRef(null);
   const localStreamRef = useRef(null);
   const remoteStreamRef = useRef(null);
+  const pendingAnswerRef = useRef(false);
+  const pendingCallerIdRef = useRef(null);
+  const signalWaitTimerRef = useRef(null);
+  const answerWithOfferRef = useRef(null);
+  const callTimeoutRef = useRef(null);
+
+  // Switch outgoing status from 'calling' -> 'ringing' automatically when callee comes online
+  useEffect(() => {
+    if (!isCalling || callAccepted || !targetUser?._id) return;
+    const isTargetOnline = (onlineUsers || []).includes(targetUser._id);
+    setCallStatus(isTargetOnline ? 'ringing' : 'calling');
+  }, [isCalling, callAccepted, targetUser?._id, onlineUsers]);
+
+  // Auto-cut unanswered calls after 60 seconds on the client side as well
+  useEffect(() => {
+    if (callTimeoutRef.current) {
+      clearTimeout(callTimeoutRef.current);
+      callTimeoutRef.current = null;
+    }
+
+    const isOutgoingWaiting = isCalling && !callAccepted;
+    const isIncomingWaiting = !!call.isReceivingCall && !callAccepted;
+
+    if (isOutgoingWaiting || isIncomingWaiting) {
+      callTimeoutRef.current = setTimeout(() => {
+        if (isOutgoingWaiting) {
+          Toast.show({
+            type: 'info',
+            text1: 'No Answer',
+            text2: `${targetUserRef.current?.name || 'User'} did not answer`,
+          });
+          if (socket && targetUserRef.current?._id) {
+            socket.emit('endCall', { to: targetUserRef.current._id });
+          }
+        } else {
+          Toast.show({
+            type: 'info',
+            text1: 'Missed Call',
+            text2: `Missed call from ${call.name || 'Unknown'}`,
+          });
+        }
+        resetCallState();
+      }, UNANSWERED_CALL_TIMEOUT_MS);
+    }
+
+    return () => {
+      if (callTimeoutRef.current) {
+        clearTimeout(callTimeoutRef.current);
+        callTimeoutRef.current = null;
+      }
+    };
+  }, [isCalling, call.isReceivingCall, callAccepted, call.name, socket]);
 
   useEffect(() => {
     targetUserRef.current = targetUser;
@@ -189,10 +243,11 @@ export const CallProvider = ({ children }) => {
     const onCallUser = ({ from, callerId, name: callerName, signal, callType: incomingType, profilepic }) => {
       console.log('Incoming call received from:', callerName, from, incomingType);
 
+      const resolvedCallerId = callerId || from;
       const newCall = {
         isReceivingCall: true,
-        from, // Socket ID of caller for return signal
-        callerId,
+        from, // Caller ID / Socket ID for return signal
+        callerId: resolvedCallerId,
         name: callerName,
         signal,
         callType: incomingType || 'audio',
@@ -202,14 +257,29 @@ export const CallProvider = ({ children }) => {
       setCall(newCall);
       setCallType(incomingType || 'audio');
       setIsCalling(false);
-      setCallAccepted(false);
       setCallEnded(false);
+
+      // If the user already tapped Answer while the app was launching from killed state
+      // and we were waiting for the caller's SDP offer, complete the answer now.
+      if (pendingAnswerRef.current && signal?.sdp && answerWithOfferRef.current) {
+        console.log('Received pending caller signal, completing auto-answer...');
+        pendingAnswerRef.current = false;
+        pendingCallerIdRef.current = null;
+        if (signalWaitTimerRef.current) {
+          clearTimeout(signalWaitTimerRef.current);
+          signalWaitTimerRef.current = null;
+        }
+        answerWithOfferRef.current(newCall);
+        return;
+      }
+
+      setCallAccepted(false);
 
       // Show heads-up/full-screen banner when app is minimized so user sees Answer/Decline UI
       if (AppState.currentState !== 'active') {
         displayIncomingCallNotification({
           type: 'call',
-          callerId: callerId || from,
+          callerId: resolvedCallerId,
           callerName: callerName || 'Unknown',
           callType: incomingType || 'audio',
           title: `Incoming ${incomingType === 'video' ? 'video' : 'voice'} call`,
@@ -266,6 +336,37 @@ export const CallProvider = ({ children }) => {
       resetCallState();
     };
 
+    // Unanswered call timed out after 60s on server
+    const onCallTimeout = ({ reason } = {}) => {
+      console.log('Call timed out:', reason);
+      Toast.show({
+        type: 'info',
+        text1: reason === 'missed' ? 'Missed Call' : 'No Answer',
+        text2:
+          reason === 'missed'
+            ? 'You missed an incoming call'
+            : `${targetUserRef.current?.name || 'User'} did not answer`,
+      });
+      resetCallState();
+    };
+
+    // Missed call received (real-time or queued while offline)
+    const onMissedCall = (missedEntry) => {
+      if (!missedEntry) return;
+      addCallHistory(
+        {
+          id: missedEntry.id || `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          contactId: missedEntry.contactId,
+          name: missedEntry.name || 'Unknown',
+          profilepic: missedEntry.profilepic,
+          type: missedEntry.type || 'audio',
+          direction: 'missed',
+          timestamp: missedEntry.timestamp || new Date().toISOString(),
+        },
+        authUser?.user?._id
+      );
+    };
+
     // Group call invitation
     const onGroupCallInvitation = ({ roomId, callType: gType, callerName, callerId, participants }) => {
       console.log('Incoming group call:', roomId, callerName);
@@ -319,6 +420,8 @@ export const CallProvider = ({ children }) => {
     socket.on('callAccepted', onCallAccepted);
     socket.on('callRejected', onCallRejected);
     socket.on('callEnded', onCallEnded);
+    socket.on('callTimeout', onCallTimeout);
+    socket.on('missedCall', onMissedCall);
     socket.on('group-call-invitation', onGroupCallInvitation);
     socket.on('group-call-full', onGroupCallFull);
     socket.on('user-joined-call', onUserJoinedCall);
@@ -329,6 +432,8 @@ export const CallProvider = ({ children }) => {
       socket.off('callAccepted', onCallAccepted);
       socket.off('callRejected', onCallRejected);
       socket.off('callEnded', onCallEnded);
+      socket.off('callTimeout', onCallTimeout);
+      socket.off('missedCall', onMissedCall);
       socket.off('group-call-invitation', onGroupCallInvitation);
       socket.off('group-call-full', onGroupCallFull);
       socket.off('user-joined-call', onUserJoinedCall);
@@ -353,7 +458,21 @@ export const CallProvider = ({ children }) => {
     }
   };
 
+  const clearSignalWait = () => {
+    pendingAnswerRef.current = false;
+    pendingCallerIdRef.current = null;
+    if (signalWaitTimerRef.current) {
+      clearTimeout(signalWaitTimerRef.current);
+      signalWaitTimerRef.current = null;
+    }
+  };
+
   const resetCallState = () => {
+    clearSignalWait();
+    if (callTimeoutRef.current) {
+      clearTimeout(callTimeoutRef.current);
+      callTimeoutRef.current = null;
+    }
     stopRingtoneAndVibration();
     cancelCallNotification();
     stopDurationTimer();
@@ -363,6 +482,7 @@ export const CallProvider = ({ children }) => {
     }
     setCall({});
     setIsCalling(false);
+    setCallStatus(null);
     setCallAccepted(false);
     setCallEnded(false);
     setTargetUser(null);
@@ -461,6 +581,7 @@ export const CallProvider = ({ children }) => {
     setTargetUser(user);
     setCallType(type);
     setIsCalling(true);
+    setCallStatus((onlineUsers || []).includes(user._id) ? 'ringing' : 'calling');
     setCallAccepted(false);
     setCallEnded(false);
 
@@ -536,8 +657,13 @@ export const CallProvider = ({ children }) => {
       }
 
       // 'answer' or 'open': surface incoming call UI immediately if not already active
+      pendingCallerIdRef.current = callerId;
+      if (action === 'answer') {
+        pendingAnswerRef.current = true;
+      }
+
       setCall((prev) => {
-        if (prev?.isReceivingCall) return prev;
+        if (prev?.isReceivingCall && prev?.signal?.sdp) return prev;
         return {
           isReceivingCall: true,
           from: callerId,
@@ -549,12 +675,24 @@ export const CallProvider = ({ children }) => {
         };
       });
       setCallType(data.callType || 'audio');
+
+      // Ask backend to replay the cached SDP offer for this call (critical when app was killed)
+      if (socket && callerId && data.type !== 'group-call') {
+        socket.emit('requestCallSignal', { callerId });
+      }
     };
 
     handlePending();
     return () => {
       mounted = false;
     };
+  }, [socket]);
+
+  // If a pending call action was read before the socket finished connecting,
+  // request the caller's SDP offer as soon as the socket connects.
+  useEffect(() => {
+    if (!socket || !pendingCallerIdRef.current) return;
+    socket.emit('requestCallSignal', { callerId: pendingCallerIdRef.current });
   }, [socket]);
 
   // Handle Notifee foreground actions (Answer / Decline / Tap on call banner)
@@ -578,17 +716,18 @@ export const CallProvider = ({ children }) => {
     });
   }, [call, socket]);
 
-  // Answer Incoming Call
-  const answerCall = async () => {
-    console.log('Answering call from:', call.from);
+  // Complete WebRTC answer using a known SDP offer
+  const answerWithOffer = async (callData) => {
+    const targetId = callData?.callerId || callData?.from;
+    console.log('Answering call from:', targetId);
     stopRingtoneAndVibration();
-    cancelCallNotification(call.callerId || call.from || call.roomId);
+    cancelCallNotification(targetId || callData?.roomId);
     setIsCalling(false);
     setCallAccepted(true);
-    setCall((prev) => ({ ...prev, isReceivingCall: false }));
+    setCall((prev) => ({ ...prev, ...callData, isReceivingCall: false }));
     startDurationTimer();
 
-    const isVideo = call.callType === 'video';
+    const isVideo = callData?.callType === 'video';
     setIsSpeakerOn(isVideo);
     if (AudioRouter) {
       AudioRouter.setSpeakerphoneOn(isVideo).catch(() => {});
@@ -601,20 +740,9 @@ export const CallProvider = ({ children }) => {
     const pc = createPeerConnectionInstance(stream);
 
     try {
-      if (!call.signal?.sdp) {
-        console.log('No SDP offer available yet to answer');
-        Toast.show({
-          type: 'error',
-          text1: 'Call Not Ready',
-          text2: 'Caller signal missing. Please try calling again.',
-        });
-        resetCallState();
-        return;
-      }
-
       const remoteDesc = new RTCSessionDescription({
-        type: call.signal.type || 'offer',
-        sdp: call.signal.sdp,
+        type: callData.signal.type || 'offer',
+        sdp: callData.signal.sdp,
       });
       await pc.setRemoteDescription(remoteDesc);
 
@@ -626,9 +754,9 @@ export const CallProvider = ({ children }) => {
         throw new Error('Failed to generate SDP answer');
       }
 
-      if (socket) {
+      if (socket && targetId) {
         socket.emit('answerCall', {
-          to: call.from,
+          to: targetId,
           signal: completeAnswer,
         });
       }
@@ -636,6 +764,44 @@ export const CallProvider = ({ children }) => {
       console.error('Error answering call:', err);
       resetCallState();
     }
+  };
+  answerWithOfferRef.current = answerWithOffer;
+
+  // Answer Incoming Call
+  const answerCall = async () => {
+    if (call.signal?.sdp) {
+      clearSignalWait();
+      await answerWithOffer(call);
+      return;
+    }
+
+    // When the app launches from killed state via notification, the SDP offer may still be
+    // arriving from the server over Socket.IO. Request it and wait briefly before failing.
+    const callerId = call.callerId || call.from;
+    console.log('Caller signal not loaded yet, requesting from server:', callerId);
+    stopRingtoneAndVibration();
+    cancelCallNotification(callerId || call.roomId);
+    pendingAnswerRef.current = true;
+    pendingCallerIdRef.current = callerId;
+
+    if (socket && callerId && !call.isGroup) {
+      socket.emit('requestCallSignal', { callerId });
+    }
+
+    if (signalWaitTimerRef.current) {
+      clearTimeout(signalWaitTimerRef.current);
+    }
+    signalWaitTimerRef.current = setTimeout(() => {
+      if (pendingAnswerRef.current) {
+        pendingAnswerRef.current = false;
+        Toast.show({
+          type: 'error',
+          text1: 'Call Not Ready',
+          text2: 'Caller signal missing. Please try calling again.',
+        });
+        resetCallState();
+      }
+    }, 6000);
   };
 
   // Reject Incoming Call
@@ -801,6 +967,7 @@ export const CallProvider = ({ children }) => {
       value={{
         call,
         isCalling,
+        callStatus,
         callAccepted,
         callEnded,
         callType,

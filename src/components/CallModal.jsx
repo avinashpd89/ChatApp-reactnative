@@ -35,6 +35,7 @@ const CallModal = () => {
   const {
     call,
     isCalling,
+    callStatus,
     callAccepted,
     callType,
     targetUser,
@@ -137,7 +138,10 @@ const CallModal = () => {
       return isVideo ? 'Incoming video call...' : 'Incoming voice call...';
     }
     if (isOutgoing) {
-      return isVideo ? 'Video calling...' : 'Voice calling...';
+      if (callStatus === 'ringing') {
+        return 'Ringing...';
+      }
+      return isVideo ? 'Video calling...' : 'Calling...';
     }
     return 'Connecting...';
   };

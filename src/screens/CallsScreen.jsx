@@ -10,6 +10,7 @@ import {
   TextInput,
   Alert,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import useConversation from '../zustand/useConversation';
 import { useAuth } from '../context/Authprovider';
 import { useCall } from '../context/CallContext';
@@ -147,7 +148,7 @@ const CallsScreen = () => {
   };
 
   return (
-    <View style={[styles.container, { backgroundColor: colors.background }]}>
+    <SafeAreaView edges={['top']} style={[styles.container, { backgroundColor: colors.background }]}>
       {/* Header / Search Bar */}
       {showSearch ? (
         <View style={[styles.searchHeader, { backgroundColor: colors.surface }]}>
@@ -310,7 +311,7 @@ const CallsScreen = () => {
           />
         </View>
       </Modal>
-    </View>
+    </SafeAreaView>
   );
 };
 

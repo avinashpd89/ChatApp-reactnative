@@ -1,5 +1,15 @@
 import React, { useState } from "react";
-import { View, Text, TextInput, TouchableOpacity, StyleSheet, ActivityIndicator, ScrollView } from "react-native";
+import {
+  View,
+  Text,
+  TextInput,
+  TouchableOpacity,
+  StyleSheet,
+  ActivityIndicator,
+  ScrollView,
+} from "react-native";
+import { SafeAreaView } from "react-native-safe-area-context";
+import KeyboardAwareView from "../components/KeyboardAwareView";
 import { useForm, Controller } from "react-hook-form";
 import axios from "axios";
 import { useAuth } from "../context/Authprovider";
@@ -76,8 +86,14 @@ const SignupScreen = ({ navigation }) => {
   };
 
   return (
-    <ScrollView contentContainerStyle={[styles.scrollContainer, { backgroundColor: colors.authBg }]}>
-      <View style={[styles.formCard, { backgroundColor: colors.authCard }]}>
+    <SafeAreaView style={[styles.safeArea, { backgroundColor: colors.authBg }]}>
+      <KeyboardAwareView style={styles.flex}>
+        <ScrollView
+          contentContainerStyle={[styles.scrollContainer, { backgroundColor: colors.authBg }]}
+          keyboardShouldPersistTaps="handled"
+          showsVerticalScrollIndicator={false}
+        >
+          <View style={[styles.formCard, { backgroundColor: colors.authCard }]}>
         <Text style={[styles.title, { color: colors.text }]}>Chat <Text style={styles.titleHighlight}>App</Text></Text>
         <Text style={[styles.subtitle, { color: colors.text }]}>Signup</Text>
 
@@ -175,12 +191,16 @@ const SignupScreen = ({ navigation }) => {
             {loading ? <ActivityIndicator color="#fff" /> : <Text style={styles.buttonText}>Signup</Text>}
           </TouchableOpacity>
         </View>
-      </View>
-    </ScrollView>
+          </View>
+        </ScrollView>
+      </KeyboardAwareView>
+    </SafeAreaView>
   );
 };
 
 const styles = StyleSheet.create({
+  safeArea: { flex: 1 },
+  flex: { flex: 1 },
   scrollContainer: { flexGrow: 1, backgroundColor: '#0f172a', justifyContent: 'center', alignItems: 'center', padding: 20 },
   formCard: { width: '100%', maxWidth: 400, backgroundColor: '#1e293b', padding: 25, borderRadius: 15, borderWidth: 1, borderColor: '#22c55e' },
   title: { fontSize: 32, color: '#fff', textAlign: 'center', marginBottom: 10 },

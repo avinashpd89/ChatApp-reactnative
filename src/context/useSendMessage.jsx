@@ -1,10 +1,28 @@
-import React, { useState } from "react";
+import { useState } from "react";
 import useConversation from "../zustand/useConversation.js";
 import axios from "axios";
 import { useAuth } from "../context/Authprovider.jsx";
 import { SignalManager } from "../utils/SignalManager.js";
-import { E2EValidator } from "../utils/E2EValidator.js";
 import { API_URL } from "../config/api";
+import Toast from "react-native-toast-message";
+
+// In-memory cache of recipient Signal key bundles to avoid extra HTTP round-trips on every message
+const KEY_CACHE_TTL_MS = 5 * 60 * 1000;
+const recipientKeyCache = new Map();
+
+const fetchKeyBundleCached = async (userId, token) => {
+  const cached = recipientKeyCache.get(userId);
+  if (cached && Date.now() - cached.fetchedAt < KEY_CACHE_TTL_MS) {
+    return cached.data;
+  }
+  const res = await axios.get(`${API_URL}/user/keys/fetch/${userId}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (res.data) {
+    recipientKeyCache.set(userId, { data: res.data, fetchedAt: Date.now() });
+  }
+  return res.data;
+};
 
 function useSendMessage() {
   const [loading, setLoading] = useState(false);
@@ -12,76 +30,114 @@ function useSendMessage() {
   const [authUser] = useAuth();
 
   const sendMessages = async (newMessage, messageType = "text") => {
-    if (!newMessage || !selectedConversation?._id || !authUser?.user?._id) {
+    const conversation = selectedConversation;
+    const senderId = authUser?.user?._id;
+    const token = authUser?.token;
+
+    if (!newMessage || !conversation?._id || !senderId) {
       console.log("Message, selected conversation, or auth user is missing");
       return;
     }
 
-    setLoading(true);
+    const conversationId = conversation._id;
+    const tempId = `temp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const nowIso = new Date().toISOString();
+    const messageTime = new Date().toLocaleTimeString([], {
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+    const previewText = messageType === "text" ? newMessage : `[${messageType}]`;
+
+    // 1. Optimistically render the message & update sidebar immediately (0 ms perceived latency)
+    const optimisticMessage = {
+      _id: tempId,
+      senderId,
+      receiverId: conversationId,
+      message: newMessage,
+      messageType,
+      createdAt: nowIso,
+      isPending: true,
+    };
+
+    const { updateLastMessage, setUsers, setGroups } = useConversation.getState();
+    const conversationIdStr = conversationId.toString();
+    updateLastMessage(conversationIdStr, previewText, messageTime, Date.now());
+    if (conversation.isGroup) {
+      setGroups((prev) => {
+        const list = prev || [];
+        const existingIndex = list.findIndex((g) => g._id?.toString() === conversationIdStr);
+        if (existingIndex === -1) return [conversation, ...list];
+        if (existingIndex === 0) return list;
+        const updated = [...list];
+        const [group] = updated.splice(existingIndex, 1);
+        updated.unshift(group);
+        return updated;
+      });
+    } else {
+      setUsers((prev) => {
+        const list = prev || [];
+        const existingIndex = list.findIndex((u) => u._id?.toString() === conversationIdStr);
+        if (existingIndex === -1) return [conversation, ...list];
+        if (existingIndex === 0) return list;
+        const updated = [...list];
+        const [user] = updated.splice(existingIndex, 1);
+        updated.unshift(user);
+        return updated;
+      });
+    }
+    setMessage((prev) => [...(prev || []), optimisticMessage]);
+
+    // 2. Encrypt & send in background without blocking subsequent sends
+    setLoading(false);
     try {
-      let isValid = true;
-      if (!selectedConversation.isGroup) {
-        isValid = await E2EValidator.validateBeforeSend(
-          authUser.user._id,
-          selectedConversation._id,
-          authUser.token
-        );
-      }
-
-      if (!isValid) {
-        console.error("E2E encryption validation failed");
-      }
-
       const encryptedPayload = await SignalManager.encryptMessage(
-        selectedConversation?._id,
+        conversationId,
         newMessage,
-        authUser?.user?._id,
-        async (userId) => {
-          const res = await axios.get(`${API_URL}/user/keys/fetch/${userId}`, {
-              headers: { 'Authorization': `Bearer ${authUser.token}` }
-          });
-          return res.data;
-        },
-        selectedConversation.isGroup
-          ? selectedConversation.members.map((m) =>
-              typeof m === "object" ? m._id : m,
-            )
+        senderId,
+        (userId) => fetchKeyBundleCached(userId, token),
+        conversation.isGroup
+          ? conversation.members.map((m) => (typeof m === "object" ? m._id : m))
           : null,
       );
 
       const res = await axios.post(
-        `${API_URL}/message/send/${selectedConversation._id}`,
+        `${API_URL}/message/send/${conversationId}`,
         { message: encryptedPayload, messageType },
-        { headers: { 'Authorization': `Bearer ${authUser.token}` } }
+        { headers: { Authorization: `Bearer ${token}` } },
       );
 
-      const decryptedResMessage = {
+      const savedMessage = {
         ...res.data.newMessage,
-        message: newMessage, 
+        message: newMessage,
+        isPending: false,
       };
 
-      const { updateLastMessage } = useConversation.getState();
-      const messageTime = new Date().toLocaleTimeString([], {
-        hour: "2-digit",
-        minute: "2-digit",
+      setMessage((prev) => {
+        const list = prev || [];
+        // Replace optimistic message with confirmed server message (avoid duplicates from socket echo)
+        const withoutDuplicate = list.filter(
+          (m) => m._id !== savedMessage._id || m._id === tempId,
+        );
+        const hasTemp = withoutDuplicate.some((m) => m._id === tempId);
+        if (hasTemp) {
+          return withoutDuplicate.map((m) => (m._id === tempId ? savedMessage : m));
+        }
+        return list.some((m) => m._id === savedMessage._id)
+          ? list
+          : [...list, savedMessage];
       });
-      const previewText = messageType === "text" ? newMessage : `[${messageType}]`;
-      updateLastMessage(
-        selectedConversation._id?.toString(),
-        previewText,
-        messageTime,
-        Date.now(),
-      );
-
-      setMessage((prev) =>
-        (prev || []).some((m) => m._id === decryptedResMessage._id)
-          ? prev
-          : [...(prev || []), decryptedResMessage],
-      );
-      setLoading(false);
     } catch (error) {
       console.log("Error in send messages", error);
-      setLoading(false);
+      // Remove cached key in case a stale key caused encryption failure
+      if (!conversation.isGroup) {
+        recipientKeyCache.delete(conversationId);
+      }
+      setMessage((prev) => (prev || []).filter((m) => m._id !== tempId));
+      Toast.show({
+        type: "error",
+        text1: "Failed to send message",
+        text2: error?.response?.data?.error || "Please try again",
+      });
     }
   };
 

@@ -3,11 +3,10 @@ import { AppState, NativeModules, Vibration } from "react-native";
 import { useSocketContext } from "../context/SocketContext.jsx";
 const { AudioRouter } = NativeModules;
 import useConversation from "../zustand/useConversation.js";
-import axios from "axios";
 import { useAuth } from "../context/Authprovider.jsx";
 import { SignalManager } from "../utils/SignalManager.js";
 import Toast from "react-native-toast-message";
-import { API_URL } from "../config/api";
+import { fetchAllUsers } from "./userGetAllUsers.jsx";
 import { displayMessageNotification } from "../utils/pushNotifications.js";
 
 function useGetSocketMessage() {
@@ -143,12 +142,9 @@ function useGetSocketMessage() {
           const [user] = updatedUsers.splice(userIndex, 1);
           updatedUsers.unshift(user);
           setUsers(updatedUsers);
-        } else {
+        } else if (authUser?.token) {
           try {
-            const response = await axios.get(`${API_URL}/user/allusers`, {
-              headers: { Authorization: `Bearer ${authUser.token}` },
-            });
-            setUsers(response.data);
+            await fetchAllUsers(authUser.token);
           } catch (error) {
             console.log("Error refreshing users:", error);
           }
@@ -174,7 +170,7 @@ function useGetSocketMessage() {
       socket.off("newMessage");
       socket.off("messageDeleted");
     };
-  }, [socket, setMessage, setUsers, authUser?.user?._id]);
+  }, [socket, setMessage, setUsers, authUser?.user?._id, authUser?.token]);
 }
 
 export default useGetSocketMessage;

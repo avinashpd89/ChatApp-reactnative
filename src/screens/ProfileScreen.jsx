@@ -12,8 +12,11 @@ import {
   TextInput,
   Switch,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import { useAuth } from '../context/Authprovider';
 import { useTheme } from '../context/ThemeContext';
+import useConversation from '../zustand/useConversation';
+import { invalidateUsersCache, fetchAllUsers } from '../hooks/userGetAllUsers';
 import axios from 'axios';
 import { API_URL } from '../config/api';
 import { launchImageLibrary } from 'react-native-image-picker';
@@ -77,11 +80,22 @@ const ProfileScreen = ({ navigation }) => {
   const handleAddContact = async () => {
     if (!contactEmail.trim()) return;
     try {
-      await axios.post(
+      const res = await axios.post(
         `${API_URL}/user/add`,
         { email: contactEmail.trim() },
         { headers: { Authorization: `Bearer ${authUser?.token}` } }
       );
+      const newContact = res.data?.user;
+      if (newContact?._id) {
+        const newContactId = newContact._id.toString();
+        useConversation.getState().setUsers((prev) => {
+          const list = prev || [];
+          const filtered = list.filter((u) => u._id?.toString() !== newContactId);
+          return [newContact, ...filtered];
+        });
+      }
+      invalidateUsersCache();
+      fetchAllUsers(authUser?.token).catch(() => {});
       Toast.show({ type: 'success', text1: 'Contact added successfully' });
       setShowAddContactModal(false);
       setContactEmail('');
@@ -111,7 +125,7 @@ const ProfileScreen = ({ navigation }) => {
   };
 
   return (
-    <View style={[styles.container, { backgroundColor: colors.background }]}>
+    <SafeAreaView edges={['top']} style={[styles.container, { backgroundColor: colors.background }]}>
       {/* Header */}
       <View style={[styles.header, { backgroundColor: colors.background }]}>
         <Text style={[styles.headerTitle, { color: colors.text }]}>Settings</Text>
@@ -336,7 +350,7 @@ const ProfileScreen = ({ navigation }) => {
           </View>
         </View>
       </Modal>
-    </View>
+    </SafeAreaView>
   );
 };
 

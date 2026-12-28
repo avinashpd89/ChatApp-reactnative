@@ -38,6 +38,19 @@ class AudioRouterModule(private val reactContext: ReactApplicationContext) :
     }
 
     @ReactMethod
+    fun getRingtoneUri(promise: Promise) {
+        try {
+            val uri = RingtoneManager.getActualDefaultRingtoneUri(
+                reactContext,
+                RingtoneManager.TYPE_RINGTONE
+            ) ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+            promise.resolve(uri?.toString())
+        } catch (e: Exception) {
+            promise.resolve(null)
+        }
+    }
+
+    @ReactMethod
     fun playRingtone(promise: Promise) {
         try {
             stopRingtoneInternal()

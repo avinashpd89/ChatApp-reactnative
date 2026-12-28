@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useCallback, useState } from 'react';
 import {
   View,
   Text,
@@ -11,6 +11,8 @@ import {
   Image,
   Alert,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
+import { useFocusEffect } from '@react-navigation/native';
 import Ionicons from 'react-native-vector-icons/Ionicons';
 import userGetAllUsers from '../hooks/userGetAllUsers';
 import useGetGroups from '../hooks/useGetGroups';
@@ -32,8 +34,14 @@ const BackArrowIcon = require('../assets/BackArrow.png');
 const ThreeDotsIcon = require('../assets/Three dots.png');
 
 const ChatsScreen = ({ navigation }) => {
-  const [allUsers, loadingUsers] = userGetAllUsers();
+  const [allUsers, loadingUsers, refreshUsers] = userGetAllUsers();
   const [groups, loadingGroups, setGroups] = useGetGroups();
+
+  useFocusEffect(
+    useCallback(() => {
+      refreshUsers();
+    }, [refreshUsers])
+  );
   const [searchQuery, setSearchQuery] = useState('');
   const [filterType, setFilterType] = useState('All'); // 'All' | 'Unread' | 'Groups'
   const {
@@ -228,7 +236,7 @@ const ChatsScreen = ({ navigation }) => {
   };
 
   return (
-    <View style={[styles.container, { backgroundColor: colors.background }]}>
+    <SafeAreaView edges={['top']} style={[styles.container, { backgroundColor: colors.background }]}>
       {/* Top App Bar / Multi-select Action Bar */}
       {isSelectionMode ? (
         <View style={[styles.selectionBar, { backgroundColor: colors.surface }]}>
@@ -429,7 +437,7 @@ const ChatsScreen = ({ navigation }) => {
           </View>
         </View>
       </Modal>
-    </View>
+    </SafeAreaView>
   );
 };
 

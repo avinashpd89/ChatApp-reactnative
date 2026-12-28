@@ -1,17 +1,18 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   View,
   Text,
   FlatList,
   StyleSheet,
   ActivityIndicator,
-  KeyboardAvoidingView,
   Platform,
   TouchableOpacity,
   Image,
   Modal,
   Alert,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import KeyboardAwareView from '../components/KeyboardAwareView';
 import useGetMessage from '../hooks/useGetMessage';
 import MessageBubble from '../components/MessageBubble';
 import MessageInput from '../components/MessageInput';
@@ -69,11 +70,22 @@ const ChatScreen = ({ navigation, route }) => {
   const { onlineUsers } = useSocketContext();
   const [authUser] = useAuth();
   const { colors } = useTheme();
+  const insets = useSafeAreaInsets();
   const flatListRef = useRef(null);
 
   const [showInfoModal, setShowInfoModal] = useState(false);
   const [showMenu, setShowMenu] = useState(false);
   const [mediaViewerData, setMediaViewerData] = useState(null);
+  const [keyboardOpen, setKeyboardOpen] = useState(false);
+
+  const handleKeyboardToggle = useCallback((isOpen) => {
+    setKeyboardOpen(isOpen);
+    if (isOpen) {
+      setTimeout(() => {
+        flatListRef.current?.scrollToEnd({ animated: true });
+      }, 100);
+    }
+  }, []);
 
   const isGroup = selectedConversation?.isGroup;
   const conversationId = selectedConversation?._id;
@@ -134,13 +146,21 @@ const ChatScreen = ({ navigation, route }) => {
   };
 
   return (
-    <KeyboardAvoidingView
+    <KeyboardAwareView
       style={[styles.container, { backgroundColor: colors.chatBackground }]}
-      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-      keyboardVerticalOffset={Platform.OS === 'ios' ? 90 : 0}
+      onKeyboardToggle={handleKeyboardToggle}
     >
       {/* WhatsApp Header */}
-      <View style={[styles.header, { backgroundColor: colors.surface, borderBottomColor: colors.borderStrong }]}>
+      <View
+        style={[
+          styles.header,
+          {
+            backgroundColor: colors.surface,
+            borderBottomColor: colors.borderStrong,
+            paddingTop: insets.top + 8,
+          },
+        ]}
+      >
         <TouchableOpacity
           style={styles.backBtn}
           onPress={() => navigation.goBack()}
@@ -246,7 +266,9 @@ const ChatScreen = ({ navigation, route }) => {
       )}
 
       {/* Message Input Box */}
-      <MessageInput />
+      <View style={{ paddingBottom: keyboardOpen ? 0 : insets.bottom, backgroundColor: colors.chatBackground }}>
+        <MessageInput />
+      </View>
 
       {/* Contact / Group Info Modal (Opens ONLY when user explicitly taps header or menu) */}
       {isGroup ? (
@@ -273,7 +295,7 @@ const ChatScreen = ({ navigation, route }) => {
       {/* Three-dots Menu Modal */}
       <Modal visible={showMenu} transparent animationType="fade" onRequestClose={() => setShowMenu(false)}>
         <TouchableOpacity style={styles.menuOverlay} activeOpacity={1} onPress={() => setShowMenu(false)}>
-          <View style={[styles.dropdownMenu, { backgroundColor: colors.menuBg }]}>
+          <View style={[styles.dropdownMenu, { backgroundColor: colors.menuBg, top: insets.top + 50 }]}>
             <TouchableOpacity
               style={styles.dropdownItem}
               onPress={() => {
@@ -291,7 +313,7 @@ const ChatScreen = ({ navigation, route }) => {
           </View>
         </TouchableOpacity>
       </Modal>
-    </KeyboardAvoidingView>
+    </KeyboardAwareView>
   );
 };
 

@@ -1,5 +1,6 @@
 import React from 'react';
 import { View, Text, TouchableOpacity, StyleSheet, Image } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useAuth } from '../context/Authprovider';
 import { useTheme } from '../context/ThemeContext';
 import useConversation from '../zustand/useConversation';
@@ -12,6 +13,7 @@ const CustomTabBar = ({ state, descriptors, navigation }) => {
   const [authUser] = useAuth();
   const { colors } = useTheme();
   const { unreadCounts } = useConversation();
+  const insets = useSafeAreaInsets();
 
   // Total unread messages count
   const totalUnread = Object.values(unreadCounts || {}).reduce((acc, count) => acc + (count || 0), 0);
@@ -73,7 +75,11 @@ const CustomTabBar = ({ state, descriptors, navigation }) => {
     <View
       style={[
         styles.tabBarContainer,
-        { backgroundColor: colors.background, borderTopColor: colors.border },
+        {
+          backgroundColor: colors.background,
+          borderTopColor: colors.border,
+          paddingBottom: Math.max(insets.bottom, 8),
+        },
       ]}
     >
       {state.routes.map((route, index) => {

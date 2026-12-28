@@ -1,5 +1,6 @@
 import React, { useEffect } from 'react';
 import { StatusBar } from 'react-native';
+import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { Authprovider, useAuth } from './context/Authprovider';
 import { SocketProvider } from './context/SocketContext';
 import { CallProvider } from './context/CallContext';
@@ -30,7 +31,8 @@ function ThemedAppContent(): React.JSX.Element {
     <>
       <StatusBar
         barStyle={isDark ? 'light-content' : 'dark-content'}
-        backgroundColor={colors.background}
+        backgroundColor="transparent"
+        translucent
       />
       <AppNavigator />
       <CallModal />
@@ -41,15 +43,17 @@ function ThemedAppContent(): React.JSX.Element {
 
 function App(): React.JSX.Element {
   return (
-    <ThemeProvider>
-      <Authprovider>
-        <SocketProvider>
-          <CallProvider>
-            <ThemedAppContent />
-          </CallProvider>
-        </SocketProvider>
-      </Authprovider>
-    </ThemeProvider>
+    <SafeAreaProvider>
+      <ThemeProvider>
+        <Authprovider>
+          <SocketProvider>
+            <CallProvider>
+              <ThemedAppContent />
+            </CallProvider>
+          </SocketProvider>
+        </Authprovider>
+      </ThemeProvider>
+    </SafeAreaProvider>
   );
 }
 

@@ -1,4 +1,4 @@
-import { Platform, PermissionsAndroid } from 'react-native';
+import { Platform, PermissionsAndroid, NativeModules } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import notifee, {
   AndroidCategory,
@@ -17,16 +17,33 @@ import axios from 'axios';
 import { API_URL } from '../config/api';
 
 export const MESSAGES_CHANNEL_ID = 'messages';
-export const CALLS_CHANNEL_ID = 'calls';
+export const CALLS_CHANNEL_ID = 'calls_ringtone';
 export const PENDING_CALL_ACTION_KEY = 'pendingCallAction';
+
+async function getCallRingtoneSound() {
+  if (Platform.OS !== 'android') return 'default';
+  try {
+    const uri = await NativeModules.AudioRouter?.getRingtoneUri?.();
+    if (uri && typeof uri === 'string') {
+      return uri;
+    }
+  } catch (error) {
+    console.log('Error getting default phone ringtone URI:', error);
+  }
+  return 'default';
+}
 
 /**
  * Create Android 8+ notification channels with HIGH importance
  * so heads-up banners, sound, vibration, and full-screen call intents work.
+ * Messages use the default notification sound; calls use the device phone ringtone.
  */
 export async function ensureNotificationChannels() {
   if (Platform.OS !== 'android') return;
   try {
+    // Clean up legacy 'calls' channel that was created with notification sound
+    await notifee.deleteChannel('calls').catch(() => {});
+
     await notifee.createChannel({
       id: MESSAGES_CHANNEL_ID,
       name: 'Messages',
@@ -38,13 +55,14 @@ export async function ensureNotificationChannels() {
       badge: true,
     });
 
+    const ringtoneSound = await getCallRingtoneSound();
     await notifee.createChannel({
       id: CALLS_CHANNEL_ID,
       name: 'Incoming Calls',
       description: 'Incoming voice and video calls',
       importance: AndroidImportance.HIGH,
       visibility: AndroidVisibility.PUBLIC,
-      sound: 'default',
+      sound: ringtoneSound,
       vibration: true,
       vibrationPattern: [500, 1000, 500, 1000],
       bypassDnd: true,
@@ -90,6 +108,7 @@ export async function displayMessageNotification(data = {}) {
 export async function displayIncomingCallNotification(data = {}) {
   try {
     await ensureNotificationChannels();
+    const ringtoneSound = await getCallRingtoneSound();
     const callId = data.callerId || data.roomId || 'incoming';
     const typeLabel = data.callType === 'video' ? 'video' : 'voice';
     const title = data.title || `Incoming ${typeLabel} call`;
@@ -119,7 +138,7 @@ export async function displayIncomingCallNotification(data = {}) {
         ongoing: true,
         autoCancel: false,
         loopSound: true,
-        sound: 'default',
+        sound: ringtoneSound,
         vibrationPattern: [500, 1000, 500, 1000],
         timeoutAfter: 45000,
         smallIcon: 'ic_launcher',
