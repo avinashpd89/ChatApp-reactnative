@@ -26,20 +26,25 @@ const fetchKeyBundleCached = async (userId, token) => {
 
 function useSendMessage() {
   const [loading, setLoading] = useState(false);
-  const { message, setMessage, selectedConversation } = useConversation();
+  const { setMessage, selectedConversation } = useConversation();
   const [authUser] = useAuth();
 
-  const sendMessages = async (newMessage, messageType = "text") => {
-    const conversation = selectedConversation;
+  const sendMessages = async (newMessage, messageType = "text", options = {}) => {
+    const conversation = options.targetConversation || selectedConversation;
     const senderId = authUser?.user?._id;
     const token = authUser?.token;
+    const replyTo = options.replyTo || null;
+    const isForwarded = Boolean(options.isForwarded);
 
     if (!newMessage || !conversation?._id || !senderId) {
       console.log("Message, selected conversation, or auth user is missing");
-      return;
+      return null;
     }
 
     const conversationId = conversation._id;
+    const conversationIdStr = conversationId.toString();
+    const isActiveConversation =
+      selectedConversation?._id?.toString() === conversationIdStr;
     const tempId = `temp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const nowIso = new Date().toISOString();
     const messageTime = new Date().toLocaleTimeString([], {
@@ -57,10 +62,11 @@ function useSendMessage() {
       messageType,
       createdAt: nowIso,
       isPending: true,
+      isForwarded,
+      ...(replyTo ? { replyTo } : {}),
     };
 
     const { updateLastMessage, setUsers, setGroups } = useConversation.getState();
-    const conversationIdStr = conversationId.toString();
     updateLastMessage(conversationIdStr, previewText, messageTime, Date.now());
     if (conversation.isGroup) {
       setGroups((prev) => {
@@ -85,7 +91,10 @@ function useSendMessage() {
         return updated;
       });
     }
-    setMessage((prev) => [...(prev || []), optimisticMessage]);
+
+    if (isActiveConversation) {
+      setMessage((prev) => [...(prev || []), optimisticMessage]);
+    }
 
     // 2. Encrypt & send in background without blocking subsequent sends
     setLoading(false);
@@ -96,13 +105,20 @@ function useSendMessage() {
         senderId,
         (userId) => fetchKeyBundleCached(userId, token),
         conversation.isGroup
-          ? conversation.members.map((m) => (typeof m === "object" ? m._id : m))
+          ? (conversation.members || []).map((m) => (typeof m === "object" ? m._id : m))
           : null,
       );
 
+      const requestBody = {
+        message: encryptedPayload,
+        messageType,
+        ...(isForwarded ? { isForwarded: true } : {}),
+        ...(replyTo ? { replyTo } : {}),
+      };
+
       const res = await axios.post(
         `${API_URL}/message/send/${conversationId}`,
-        { message: encryptedPayload, messageType },
+        requestBody,
         { headers: { Authorization: `Bearer ${token}` } },
       );
 
@@ -110,34 +126,45 @@ function useSendMessage() {
         ...res.data.newMessage,
         message: newMessage,
         isPending: false,
+        isForwarded: res.data.newMessage?.isForwarded ?? isForwarded,
+        ...(replyTo && !res.data.newMessage?.replyTo ? { replyTo } : {}),
       };
 
-      setMessage((prev) => {
-        const list = prev || [];
-        // Replace optimistic message with confirmed server message (avoid duplicates from socket echo)
-        const withoutDuplicate = list.filter(
-          (m) => m._id !== savedMessage._id || m._id === tempId,
-        );
-        const hasTemp = withoutDuplicate.some((m) => m._id === tempId);
-        if (hasTemp) {
-          return withoutDuplicate.map((m) => (m._id === tempId ? savedMessage : m));
-        }
-        return list.some((m) => m._id === savedMessage._id)
-          ? list
-          : [...list, savedMessage];
-      });
+      if (isActiveConversation) {
+        setMessage((prev) => {
+          const list = prev || [];
+          // Replace optimistic message with confirmed server message (avoid duplicates from socket echo)
+          const withoutDuplicate = list.filter(
+            (m) => m._id !== savedMessage._id || m._id === tempId,
+          );
+          const hasTemp = withoutDuplicate.some((m) => m._id === tempId);
+          if (hasTemp) {
+            return withoutDuplicate.map((m) => (m._id === tempId ? savedMessage : m));
+          }
+          return list.some((m) => m._id === savedMessage._id)
+            ? list
+            : [...list, savedMessage];
+        });
+      }
+
+      return savedMessage;
     } catch (error) {
       console.log("Error in send messages", error);
       // Remove cached key in case a stale key caused encryption failure
       if (!conversation.isGroup) {
         recipientKeyCache.delete(conversationId);
       }
-      setMessage((prev) => (prev || []).filter((m) => m._id !== tempId));
-      Toast.show({
-        type: "error",
-        text1: "Failed to send message",
-        text2: error?.response?.data?.error || "Please try again",
-      });
+      if (isActiveConversation) {
+        setMessage((prev) => (prev || []).filter((m) => m._id !== tempId));
+      }
+      if (!options.suppressErrorToast) {
+        Toast.show({
+          type: "error",
+          text1: "Failed to send message",
+          text2: error?.response?.data?.error || "Please try again",
+        });
+      }
+      throw error;
     }
   };
 

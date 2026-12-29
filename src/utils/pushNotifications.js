@@ -1,4 +1,4 @@
-import { Platform, PermissionsAndroid, NativeModules } from 'react-native';
+import { AppState, Platform, PermissionsAndroid, NativeModules } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import notifee, {
   AndroidCategory,
@@ -17,32 +17,22 @@ import axios from 'axios';
 import { API_URL } from '../config/api';
 
 export const MESSAGES_CHANNEL_ID = 'messages';
-export const CALLS_CHANNEL_ID = 'calls_ringtone';
+export const CALLS_CHANNEL_ID = 'calls_ringtone_v2';
 export const PENDING_CALL_ACTION_KEY = 'pendingCallAction';
-
-async function getCallRingtoneSound() {
-  if (Platform.OS !== 'android') return 'default';
-  try {
-    const uri = await NativeModules.AudioRouter?.getRingtoneUri?.();
-    if (uri && typeof uri === 'string') {
-      return uri;
-    }
-  } catch (error) {
-    console.log('Error getting default phone ringtone URI:', error);
-  }
-  return 'default';
-}
 
 /**
  * Create Android 8+ notification channels with HIGH importance
  * so heads-up banners, sound, vibration, and full-screen call intents work.
- * Messages use the default notification sound; calls use the device phone ringtone.
+ * Messages use the default notification sound.
+ * Calls use a silent notification channel while AudioRouter.playRingtone() plays the real
+ * looping phone call ringtone (Notifee cannot resolve content:// URIs for channel sounds).
  */
 export async function ensureNotificationChannels() {
   if (Platform.OS !== 'android') return;
   try {
-    // Clean up legacy 'calls' channel that was created with notification sound
+    // Clean up legacy call channels that fell back to the short notification chime
     await notifee.deleteChannel('calls').catch(() => {});
+    await notifee.deleteChannel('calls_ringtone').catch(() => {});
 
     await notifee.createChannel({
       id: MESSAGES_CHANNEL_ID,
@@ -55,14 +45,12 @@ export async function ensureNotificationChannels() {
       badge: true,
     });
 
-    const ringtoneSound = await getCallRingtoneSound();
     await notifee.createChannel({
       id: CALLS_CHANNEL_ID,
       name: 'Incoming Calls',
       description: 'Incoming voice and video calls',
       importance: AndroidImportance.HIGH,
       visibility: AndroidVisibility.PUBLIC,
-      sound: ringtoneSound,
       vibration: true,
       vibrationPattern: [500, 1000, 500, 1000],
       bypassDnd: true,
@@ -108,7 +96,6 @@ export async function displayMessageNotification(data = {}) {
 export async function displayIncomingCallNotification(data = {}) {
   try {
     await ensureNotificationChannels();
-    const ringtoneSound = await getCallRingtoneSound();
     const callId = data.callerId || data.roomId || 'incoming';
     const typeLabel = data.callType === 'video' ? 'video' : 'voice';
     const title = data.title || `Incoming ${typeLabel} call`;
@@ -117,6 +104,26 @@ export async function displayIncomingCallNotification(data = {}) {
       (data.callerName
         ? `${data.callerName} is calling you...`
         : `Incoming ${typeLabel} call`);
+
+    // Play the device's actual looping phone ringtone instead of notification chime
+    let launchedFullScreen = false;
+    if (Platform.OS === 'android') {
+      NativeModules.AudioRouter?.playRingtone?.().catch(() => {});
+      // Attempt to launch the full-screen incoming call interface directly
+      if (AppState.currentState !== 'active') {
+        launchedFullScreen = !!(await NativeModules.AudioRouter?.launchIncomingCallScreen?.().catch(
+          () => false,
+        ));
+      } else {
+        launchedFullScreen = true;
+      }
+    }
+
+    // If the full-screen call interface is already active or was launched directly,
+    // skip posting the duplicate heads-up notification banner on top of it.
+    if (launchedFullScreen) {
+      return;
+    }
 
     await notifee.displayNotification({
       id: `call-${callId}`,
@@ -137,13 +144,12 @@ export async function displayIncomingCallNotification(data = {}) {
         visibility: AndroidVisibility.PUBLIC,
         ongoing: true,
         autoCancel: false,
-        loopSound: true,
-        sound: ringtoneSound,
         vibrationPattern: [500, 1000, 500, 1000],
         timeoutAfter: 45000,
         smallIcon: 'ic_launcher',
         fullScreenAction: {
           id: 'default',
+          launchActivity: 'default',
         },
         pressAction: {
           id: 'default',
@@ -172,10 +178,14 @@ export async function displayIncomingCallNotification(data = {}) {
 }
 
 /**
- * Cancel an active incoming call notification (when answered, declined, or ended).
+ * Cancel an active incoming call notification (when answered, declined, ended, or superseded
+ * by the full-screen CallModal).
  */
-export async function cancelCallNotification(callId) {
+export async function cancelCallNotification(callId, { stopRingtone = true } = {}) {
   try {
+    if (Platform.OS === 'android' && stopRingtone) {
+      NativeModules.AudioRouter?.stopRingtone?.().catch(() => {});
+    }
     if (callId) {
       await notifee.cancelNotification(`call-${callId}`);
     }

@@ -1,6 +1,6 @@
 import { create } from 'zustand'
 import { persist, createJSONStorage } from 'zustand/middleware'
-import AsyncStorage from '@react-native-async-storage/async-storage'
+import { zustandFileStorage } from '../utils/localCache'
 
 const useConversation = create(
     persist(
@@ -58,6 +58,33 @@ const useConversation = create(
             lastMessages: {},
             pinnedChats: [],
             mutedChats: [],
+            pinnedMessages: {},
+            togglePinMessage: (conversationId, msg) => set((state) => {
+                if (!conversationId || !msg?._id) return state;
+                const convKey = conversationId.toString();
+                const currentMap = state.pinnedMessages || {};
+                const existing = currentMap[convKey];
+                const isSame = existing?._id === msg._id;
+                const nextMap = { ...currentMap };
+                if (isSame) {
+                    delete nextMap[convKey];
+                } else {
+                    nextMap[convKey] = {
+                        _id: msg._id,
+                        senderId: msg.senderId,
+                        messageType: msg.messageType || 'text',
+                        message:
+                            msg.messageType === 'image'
+                                ? 'Photo'
+                                : msg.messageType === 'video'
+                                ? 'Video'
+                                : msg.messageType === 'document'
+                                ? 'Document'
+                                : (msg.message || '').slice(0, 120),
+                    };
+                }
+                return { pinnedMessages: nextMap };
+            }),
             togglePinChats: (ids = []) => set((state) => {
                 const current = state.pinnedChats || [];
                 const allPinned = ids.length > 0 && ids.every((id) => current.includes(id));
@@ -136,7 +163,7 @@ const useConversation = create(
         }),
         {
             name: 'chat-metadata',
-            storage: createJSONStorage(() => AsyncStorage),
+            storage: createJSONStorage(() => zustandFileStorage),
             partialize: (state) => ({
                 unreadCounts: state.unreadCounts,
                 lastMessages: state.lastMessages,
@@ -145,6 +172,7 @@ const useConversation = create(
                 callHistory: state.callHistory,
                 pinnedChats: state.pinnedChats,
                 mutedChats: state.mutedChats,
+                pinnedMessages: state.pinnedMessages,
             }),
         }
     )

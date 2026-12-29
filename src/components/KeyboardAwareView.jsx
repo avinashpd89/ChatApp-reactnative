@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Keyboard,
   KeyboardAvoidingView,
@@ -21,7 +21,19 @@ const KeyboardAwareView = ({
   const [keyboardPadding, setKeyboardPadding] = useState(0);
   const fullHeightRef = useRef(0);
   const currentHeightRef = useRef(0);
+  const lastKbHeightRef = useRef(0);
   const keyboardVisibleRef = useRef(false);
+
+  const applyAndroidPadding = useCallback((kbHeight) => {
+    const shrunkBy = fullHeightRef.current - currentHeightRef.current;
+    // If Android adjustResize already shrunk the view by most of the
+    // keyboard height, don't double-pad.
+    if (fullHeightRef.current > 0 && shrunkBy > kbHeight * 0.5) {
+      setKeyboardPadding(0);
+    } else {
+      setKeyboardPadding(Math.max(kbHeight - keyboardVerticalOffset, 0));
+    }
+  }, [keyboardVerticalOffset]);
 
   useEffect(() => {
     const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
@@ -33,19 +45,14 @@ const KeyboardAwareView = ({
 
       if (Platform.OS === 'android') {
         const kbHeight = e?.endCoordinates?.height || 0;
-        const shrunkBy = fullHeightRef.current - currentHeightRef.current;
-        // If Android adjustResize already shrunk the view by most of the
-        // keyboard height, don't double-pad.
-        if (fullHeightRef.current > 0 && shrunkBy > kbHeight * 0.5) {
-          setKeyboardPadding(0);
-        } else {
-          setKeyboardPadding(Math.max(kbHeight - keyboardVerticalOffset, 0));
-        }
+        lastKbHeightRef.current = kbHeight;
+        applyAndroidPadding(kbHeight);
       }
     });
 
     const hideSub = Keyboard.addListener(hideEvent, () => {
       keyboardVisibleRef.current = false;
+      lastKbHeightRef.current = 0;
       setKeyboardPadding(0);
       if (onKeyboardToggle) onKeyboardToggle(false);
     });
@@ -54,7 +61,7 @@ const KeyboardAwareView = ({
       showSub.remove();
       hideSub.remove();
     };
-  }, [keyboardVerticalOffset, onKeyboardToggle]);
+  }, [applyAndroidPadding, onKeyboardToggle]);
 
   if (Platform.OS === 'ios') {
     return (
@@ -76,6 +83,9 @@ const KeyboardAwareView = ({
         currentHeightRef.current = h;
         if (!keyboardVisibleRef.current) {
           fullHeightRef.current = Math.max(fullHeightRef.current, h);
+        } else if (lastKbHeightRef.current > 0) {
+          // Re-check after Android adjustResize finishes laying out so we never double-pad
+          applyAndroidPadding(lastKbHeightRef.current);
         }
       }}
     >

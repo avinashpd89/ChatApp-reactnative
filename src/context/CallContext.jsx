@@ -641,12 +641,31 @@ export const CallProvider = ({ children }) => {
   useEffect(() => {
     let mounted = true;
     const handlePending = async () => {
-      const pending = await consumePendingCallAction();
+      // Query AsyncStorage and Notifee initial notification in parallel for fastest cold-start
+      const [storedPending, initialNotif] = await Promise.all([
+        consumePendingCallAction().catch(() => null),
+        notifee.getInitialNotification().catch(() => null),
+      ]);
+
+      let pending = storedPending;
+      if (!pending?.data) {
+        const initData = initialNotif?.notification?.data;
+        const isCall = initData?.type === 'call' || initData?.type === 'group-call';
+        if (isCall) {
+          const pressId = initialNotif?.pressAction?.id;
+          pending = {
+            action: pressId === 'decline' ? 'decline' : pressId === 'answer' ? 'answer' : 'open',
+            data: initData,
+          };
+        }
+      }
+
       if (!mounted || !pending?.data) return;
 
       const { action, data } = pending;
       const callerId = data.callerId || data.roomId;
-      await cancelCallNotification(callerId);
+      // Clear duplicate banner in background without blocking the full-screen UI render
+      cancelCallNotification(callerId, { stopRingtone: action !== 'open' });
 
       if (action === 'decline') {
         if (socket && callerId) {
@@ -660,6 +679,21 @@ export const CallProvider = ({ children }) => {
       pendingCallerIdRef.current = callerId;
       if (action === 'answer') {
         pendingAnswerRef.current = true;
+        if (signalWaitTimerRef.current) {
+          clearTimeout(signalWaitTimerRef.current);
+        }
+        signalWaitTimerRef.current = setTimeout(() => {
+          if (pendingAnswerRef.current) {
+            pendingAnswerRef.current = false;
+            pendingCallerIdRef.current = null;
+            Toast.show({
+              type: 'error',
+              text1: 'Call Not Ready',
+              text2: 'Caller signal missing. Please try calling again.',
+            });
+            resetCallState();
+          }
+        }, 10000);
       }
 
       setCall((prev) => {
@@ -688,11 +722,21 @@ export const CallProvider = ({ children }) => {
     };
   }, [socket]);
 
-  // If a pending call action was read before the socket finished connecting,
-  // request the caller's SDP offer as soon as the socket connects.
+  // Request the caller's SDP offer whenever the socket connects while a call action is pending.
   useEffect(() => {
-    if (!socket || !pendingCallerIdRef.current) return;
-    socket.emit('requestCallSignal', { callerId: pendingCallerIdRef.current });
+    if (!socket) return;
+    const requestPending = () => {
+      if (pendingCallerIdRef.current) {
+        socket.emit('requestCallSignal', { callerId: pendingCallerIdRef.current });
+      }
+    };
+    if (socket.connected) {
+      requestPending();
+    }
+    socket.on('connect', requestPending);
+    return () => {
+      socket.off('connect', requestPending);
+    };
   }, [socket]);
 
   // Handle Notifee foreground actions (Answer / Decline / Tap on call banner)
@@ -708,7 +752,7 @@ export const CallProvider = ({ children }) => {
           rejectCall();
         } else if (pressAction?.id === 'answer') {
           cancelCallNotification(data.callerId || data.roomId);
-          answerCall();
+          answerCall(data);
         }
       } else if (type === EventType.PRESS) {
         cancelCallNotification(data.callerId || data.roomId);
@@ -768,23 +812,41 @@ export const CallProvider = ({ children }) => {
   answerWithOfferRef.current = answerWithOffer;
 
   // Answer Incoming Call
-  const answerCall = async () => {
+  const answerCall = async (notifData = null) => {
     if (call.signal?.sdp) {
       clearSignalWait();
       await answerWithOffer(call);
       return;
     }
 
+    const safeNotifData = notifData && !notifData.nativeEvent ? notifData : null;
     // When the app launches from killed state via notification, the SDP offer may still be
     // arriving from the server over Socket.IO. Request it and wait briefly before failing.
-    const callerId = call.callerId || call.from;
+    const callerId = call.callerId || call.from || safeNotifData?.callerId || safeNotifData?.roomId;
+    const isGroup = call.isGroup || safeNotifData?.type === 'group-call';
     console.log('Caller signal not loaded yet, requesting from server:', callerId);
     stopRingtoneAndVibration();
     cancelCallNotification(callerId || call.roomId);
     pendingAnswerRef.current = true;
     pendingCallerIdRef.current = callerId;
 
-    if (socket && callerId && !call.isGroup) {
+    if (safeNotifData && callerId && !call.callerId) {
+      setCall((prev) => ({
+        ...prev,
+        isReceivingCall: true,
+        from: callerId,
+        callerId,
+        name: safeNotifData.callerName || prev?.name || 'Unknown',
+        callType: safeNotifData.callType || prev?.callType || 'audio',
+        roomId: safeNotifData.roomId || prev?.roomId,
+        isGroup,
+      }));
+      if (safeNotifData.callType) {
+        setCallType(safeNotifData.callType);
+      }
+    }
+
+    if (socket && callerId && !isGroup) {
       socket.emit('requestCallSignal', { callerId });
     }
 
@@ -794,6 +856,7 @@ export const CallProvider = ({ children }) => {
     signalWaitTimerRef.current = setTimeout(() => {
       if (pendingAnswerRef.current) {
         pendingAnswerRef.current = false;
+        pendingCallerIdRef.current = null;
         Toast.show({
           type: 'error',
           text1: 'Call Not Ready',
@@ -801,7 +864,7 @@ export const CallProvider = ({ children }) => {
         });
         resetCallState();
       }
-    }, 6000);
+    }, 10000);
   };
 
   // Reject Incoming Call

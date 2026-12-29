@@ -10,10 +10,19 @@ import {
   Dimensions,
   StatusBar,
   FlatList,
+  PanResponder,
+  TextInput,
+  ActivityIndicator,
+  KeyboardAvoidingView,
+  Platform,
 } from 'react-native';
+import axios from 'axios';
 import { useCall } from '../context/CallContext';
 import { useAuth } from '../context/Authprovider';
 import useConversation from '../zustand/useConversation';
+import { SignalManager } from '../utils/SignalManager';
+import { cancelCallNotification } from '../utils/pushNotifications';
+import { API_URL } from '../config/api';
 import Toast from 'react-native-toast-message';
 import Ionicons from 'react-native-vector-icons/Ionicons';
 import MaterialIcons from 'react-native-vector-icons/MaterialIcons';
@@ -22,6 +31,13 @@ import MaterialCommunityIcons from 'react-native-vector-icons/MaterialCommunityI
 import { RTCView } from 'react-native-webrtc';
 
 const { width, height } = Dimensions.get('window');
+const SWIPE_ACCEPT_THRESHOLD = -70;
+const QUICK_REPLIES = [
+  "Can't talk right now.",
+  "I'll call you back soon.",
+  "I'm busy, please text me.",
+  'On my way!',
+];
 const AvatarImg = require('../assets/avatar.jpg');
 const TelephoneIcon = require('../assets/telephone.png');
 const VideocallIcon = require('../assets/Videocall.png');
@@ -63,6 +79,113 @@ const CallModal = () => {
   const [authUser] = useAuth();
   const { users } = useConversation();
   const [showAddUserModal, setShowAddUserModal] = useState(false);
+  const [showReplyModal, setShowReplyModal] = useState(false);
+  const [customReply, setCustomReply] = useState('');
+  const [sendingReply, setSendingReply] = useState(false);
+
+  const answerCallRef = useRef(answerCall);
+  answerCallRef.current = answerCall;
+  const swipeTriggeredRef = useRef(false);
+
+  // Swipe-up accept drag animation
+  const swipeY = useRef(new Animated.Value(0)).current;
+  // Double-chevron upward hint animation
+  const chevronAnim = useRef(new Animated.Value(0)).current;
+
+  const panResponder = useRef(
+    PanResponder.create({
+      onStartShouldSetPanResponder: () => true,
+      onMoveShouldSetPanResponder: (_, gesture) => Math.abs(gesture.dy) > 4,
+      onPanResponderGrant: () => {
+        swipeTriggeredRef.current = false;
+      },
+      onPanResponderMove: (_, gesture) => {
+        if (swipeTriggeredRef.current) return;
+        const clampedY = Math.max(-130, Math.min(0, gesture.dy));
+        swipeY.setValue(clampedY);
+      },
+      onPanResponderRelease: (_, gesture) => {
+        if (swipeTriggeredRef.current) return;
+        if (gesture.dy <= SWIPE_ACCEPT_THRESHOLD || gesture.vy < -0.6) {
+          swipeTriggeredRef.current = true;
+          Animated.timing(swipeY, {
+            toValue: -140,
+            duration: 120,
+            useNativeDriver: true,
+          }).start(() => {
+            swipeY.setValue(0);
+            answerCallRef.current?.();
+          });
+        } else {
+          Animated.spring(swipeY, {
+            toValue: 0,
+            bounciness: 10,
+            useNativeDriver: true,
+          }).start();
+        }
+      },
+      onPanResponderTerminate: () => {
+        Animated.spring(swipeY, {
+          toValue: 0,
+          useNativeDriver: true,
+        }).start();
+      },
+    })
+  ).current;
+
+  const handleSendQuickReply = async (text) => {
+    const trimmed = (text || '').trim();
+    const callerId = call?.callerId || call?.from;
+    const senderId = authUser?.user?._id;
+    const token = authUser?.token;
+
+    if (!trimmed) return;
+    if (!callerId || !senderId || !token || call?.isGroup) {
+      setShowReplyModal(false);
+      setCustomReply('');
+      rejectCall();
+      return;
+    }
+
+    setSendingReply(true);
+    try {
+      const fetchKeyBundle = async (uid) => {
+        const res = await axios.get(`${API_URL}/user/keys/fetch/${uid}`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        return res.data;
+      };
+
+      const encryptedPayload = await SignalManager.encryptMessage(
+        callerId,
+        trimmed,
+        senderId,
+        fetchKeyBundle,
+        null
+      );
+
+      await axios.post(
+        `${API_URL}/message/send/${callerId}`,
+        { message: encryptedPayload, messageType: 'text' },
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+
+      const messageTime = new Date().toLocaleTimeString([], {
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+      useConversation.getState().updateLastMessage(callerId.toString(), trimmed, messageTime, Date.now());
+      Toast.show({ type: 'success', text1: 'Reply sent', text2: trimmed });
+    } catch (err) {
+      console.log('Error sending quick reply:', err);
+      Toast.show({ type: 'error', text1: 'Could not send reply' });
+    } finally {
+      setSendingReply(false);
+      setShowReplyModal(false);
+      setCustomReply('');
+      rejectCall();
+    }
+  };
 
   const isCallFull = participantCount >= (maxCallParticipants || 6);
   const existingUserIds = new Set(
@@ -97,7 +220,10 @@ const CallModal = () => {
 
   useEffect(() => {
     if (isCallActive) {
-      Animated.loop(
+      swipeY.setValue(0);
+      swipeTriggeredRef.current = false;
+
+      const pulseLoop = Animated.loop(
         Animated.sequence([
           Animated.timing(pulseAnim, {
             toValue: 1.15,
@@ -110,17 +236,44 @@ const CallModal = () => {
             useNativeDriver: true,
           }),
         ])
-      ).start();
+      );
+      const chevronLoop = Animated.loop(
+        Animated.timing(chevronAnim, {
+          toValue: 1,
+          duration: 1400,
+          useNativeDriver: true,
+        })
+      );
+      pulseLoop.start();
+      chevronLoop.start();
+
+      return () => {
+        pulseLoop.stop();
+        chevronLoop.stop();
+      };
     } else {
       pulseAnim.setValue(1);
+      chevronAnim.setValue(0);
+      swipeY.setValue(0);
+      setShowReplyModal(false);
+      setCustomReply('');
     }
-  }, [isCallActive]);
-
-  if (!isCallActive) return null;
+  }, [isCallActive, chevronAnim, pulseAnim, swipeY]);
 
   const isIncoming = !callAccepted && !!call?.isReceivingCall && !isCalling;
   const isOutgoing = isCalling && !callAccepted;
   const isVideo = callType === 'video';
+
+  // Ensure no duplicate heads-up notification banner remains on top of the full-screen call UI
+  useEffect(() => {
+    if (isCallActive && isIncoming) {
+      cancelCallNotification(call?.callerId || call?.from || call?.roomId, {
+        stopRingtone: false,
+      });
+    }
+  }, [isCallActive, isIncoming, call?.callerId, call?.from, call?.roomId]);
+
+  if (!isCallActive) return null;
 
   const displayName = isIncoming
     ? call.name || 'Incoming Call'
@@ -146,10 +299,31 @@ const CallModal = () => {
     return 'Connecting...';
   };
 
+  const chevronTranslateY = chevronAnim.interpolate({
+    inputRange: [0, 1],
+    outputRange: [6, -12],
+  });
+  const topChevronOpacity = chevronAnim.interpolate({
+    inputRange: [0, 0.35, 0.7, 1],
+    outputRange: [0.15, 0.55, 0.25, 0],
+  });
+  const bottomChevronOpacity = chevronAnim.interpolate({
+    inputRange: [0, 0.3, 0.65, 1],
+    outputRange: [0.65, 0.9, 0.35, 0.1],
+  });
+  const hintOpacity = swipeY.interpolate({
+    inputRange: [-60, 0],
+    outputRange: [0, 1],
+    extrapolate: 'clamp',
+  });
+
   return (
     <Modal visible={isCallActive} animationType="slide" transparent={false}>
-      <StatusBar barStyle="light-content" backgroundColor="#0b141a" />
-      <View style={styles.container}>
+      <StatusBar
+        barStyle="light-content"
+        backgroundColor={isIncoming ? '#0c3d35' : '#0b141a'}
+      />
+      <View style={[styles.container, isIncoming && styles.incomingContainer]}>
         {/* Background / Main View */}
         {isVideo && callAccepted ? (
           /* Video Call View */
@@ -224,29 +398,65 @@ const CallModal = () => {
         {/* Bottom Control Bar */}
         <View style={styles.controlsContainer}>
           {isIncoming ? (
-            /* Incoming Call Actions */
-            <View style={styles.incomingActions}>
-              <TouchableOpacity
-                style={[styles.actionBtn, styles.declineBtn]}
-                onPress={rejectCall}
-                activeOpacity={0.8}
+            /* WhatsApp-style Incoming Call Controls */
+            <View style={styles.incomingWrapper}>
+              {/* Animated double upward chevrons */}
+              <Animated.View
+                pointerEvents="none"
+                style={[
+                  styles.chevronsContainer,
+                  {
+                    opacity: hintOpacity,
+                    transform: [{ translateY: chevronTranslateY }],
+                  },
+                ]}
               >
-                <Image source={CallCancelIcon} style={styles.actionIconImage} resizeMode="contain" />
-                <Text style={styles.btnLabel}>Decline</Text>
-              </TouchableOpacity>
+                <Animated.View style={{ opacity: topChevronOpacity, marginBottom: -14 }}>
+                  <Ionicons name="chevron-up" size={26} color="#b7d4ce" />
+                </Animated.View>
+                <Animated.View style={{ opacity: bottomChevronOpacity }}>
+                  <Ionicons name="chevron-up" size={26} color="#b7d4ce" />
+                </Animated.View>
+              </Animated.View>
 
-              <TouchableOpacity
-                style={[styles.actionBtn, styles.acceptBtn]}
-                onPress={answerCall}
-                activeOpacity={0.8}
-              >
-                <Image
-                  source={isVideo ? VideocallIcon : TelephoneIcon}
-                  style={styles.acceptBtnIcon}
-                  resizeMode="contain"
-                />
-                <Text style={styles.btnLabel}>Accept</Text>
-              </TouchableOpacity>
+              <View style={styles.incomingActions}>
+                {/* Left: Reject / Decline */}
+                <TouchableOpacity
+                  style={styles.sideCircleBtn}
+                  onPress={rejectCall}
+                  activeOpacity={0.75}
+                >
+                  <MaterialIcons name="call-end" size={26} color="#f15c6d" />
+                </TouchableOpacity>
+
+                {/* Center: Swipe up to accept */}
+                <Animated.View
+                  {...panResponder.panHandlers}
+                  style={[
+                    styles.swipeAcceptBtn,
+                    { transform: [{ translateY: swipeY }] },
+                  ]}
+                >
+                  <MaterialIcons
+                    name={isVideo ? 'videocam' : 'call'}
+                    size={30}
+                    color="#ffffff"
+                  />
+                </Animated.View>
+
+                {/* Right: Quick reply message */}
+                <TouchableOpacity
+                  style={styles.sideCircleBtn}
+                  onPress={() => setShowReplyModal(true)}
+                  activeOpacity={0.75}
+                >
+                  <MaterialIcons name="chat" size={22} color="#ffffff" />
+                </TouchableOpacity>
+              </View>
+
+              <Animated.Text style={[styles.swipeHintText, { opacity: hintOpacity }]}>
+                Swipe up to accept
+              </Animated.Text>
             </View>
           ) : (
             /* Active / Outgoing Call Controls */
@@ -317,6 +527,71 @@ const CallModal = () => {
           )}
         </View>
 
+        {/* Quick Reply Message Modal (Decline with message) */}
+        <Modal
+          visible={showReplyModal}
+          transparent
+          animationType="slide"
+          onRequestClose={() => setShowReplyModal(false)}
+        >
+          <KeyboardAvoidingView
+            behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+            style={styles.addUserOverlay}
+          >
+            <View style={styles.addUserSheet}>
+              <View style={styles.addUserHeader}>
+                <Text style={styles.addUserTitle}>Reply with message</Text>
+                <TouchableOpacity
+                  onPress={() => setShowReplyModal(false)}
+                  hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+                >
+                  <Ionicons name="close" size={24} color="#fff" />
+                </TouchableOpacity>
+              </View>
+
+              {QUICK_REPLIES.map((reply) => (
+                <TouchableOpacity
+                  key={reply}
+                  style={styles.quickReplyRow}
+                  onPress={() => handleSendQuickReply(reply)}
+                  disabled={sendingReply}
+                  activeOpacity={0.7}
+                >
+                  <Text style={styles.quickReplyText}>{reply}</Text>
+                </TouchableOpacity>
+              ))}
+
+              <View style={styles.customReplyRow}>
+                <TextInput
+                  style={styles.customReplyInput}
+                  placeholder="Write a custom reply..."
+                  placeholderTextColor="#8696a0"
+                  value={customReply}
+                  onChangeText={setCustomReply}
+                  editable={!sendingReply}
+                  returnKeyType="send"
+                  onSubmitEditing={() => handleSendQuickReply(customReply)}
+                />
+                <TouchableOpacity
+                  style={[
+                    styles.customReplySendBtn,
+                    (!customReply.trim() || sendingReply) && { opacity: 0.5 },
+                  ]}
+                  onPress={() => handleSendQuickReply(customReply)}
+                  disabled={!customReply.trim() || sendingReply}
+                  activeOpacity={0.8}
+                >
+                  {sendingReply ? (
+                    <ActivityIndicator size="small" color="#fff" />
+                  ) : (
+                    <Ionicons name="send" size={18} color="#fff" />
+                  )}
+                </TouchableOpacity>
+              </View>
+            </View>
+          </KeyboardAvoidingView>
+        </Modal>
+
         {/* Add User Picker Modal (Max 6 participants) */}
         <Modal
           visible={showAddUserModal}
@@ -369,6 +644,7 @@ const CallModal = () => {
             </View>
           </View>
         </Modal>
+        {isCallActive && <Toast />}
       </View>
     </Modal>
   );
@@ -379,6 +655,9 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: '#0b141a',
     justifyContent: 'space-between',
+  },
+  incomingContainer: {
+    backgroundColor: '#0c3d35',
   },
   audioBackground: {
     flex: 1,
@@ -510,39 +789,79 @@ const styles = StyleSheet.create({
     zIndex: 999,
     elevation: 20,
   },
-  incomingActions: {
-    flexDirection: 'row',
-    justifyContent: 'space-around',
+  incomingWrapper: {
     alignItems: 'center',
   },
-  actionBtn: {
-    width: 70,
-    height: 70,
-    borderRadius: 35,
+  chevronsContainer: {
+    alignItems: 'center',
+    marginBottom: 12,
+  },
+  incomingActions: {
+    width: '100%',
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    paddingHorizontal: 24,
+  },
+  sideCircleBtn: {
+    width: 58,
+    height: 58,
+    borderRadius: 29,
+    backgroundColor: 'rgba(11, 20, 26, 0.55)',
     justifyContent: 'center',
     alignItems: 'center',
   },
-  declineBtn: {
-    backgroundColor: '#ef4444',
+  swipeAcceptBtn: {
+    width: 72,
+    height: 72,
+    borderRadius: 36,
+    backgroundColor: '#25d366',
+    justifyContent: 'center',
+    alignItems: 'center',
+    shadowColor: '#25d366',
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.45,
+    shadowRadius: 12,
+    elevation: 10,
   },
-  acceptBtn: {
-    backgroundColor: '#22c55e',
+  swipeHintText: {
+    color: '#a8c2bd',
+    fontSize: 13,
+    fontWeight: '500',
+    marginTop: 18,
+    letterSpacing: 0.2,
   },
-  actionIconImage: {
-    width: 32,
-    height: 32,
-    tintColor: '#ffffff',
+  quickReplyRow: {
+    paddingVertical: 14,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: '#2a3942',
   },
-  acceptBtnIcon: {
-    width: 32,
-    height: 32,
-    tintColor: '#ffffff',
+  quickReplyText: {
+    color: '#e9edef',
+    fontSize: 15,
   },
-  btnLabel: {
+  customReplyRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginTop: 14,
+  },
+  customReplyInput: {
+    flex: 1,
+    backgroundColor: '#2a3942',
     color: '#fff',
-    fontSize: 12,
-    marginTop: 4,
-    fontWeight: '600',
+    borderRadius: 24,
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    fontSize: 14,
+    marginRight: 10,
+  },
+  customReplySendBtn: {
+    width: 42,
+    height: 42,
+    borderRadius: 21,
+    backgroundColor: '#25d366',
+    justifyContent: 'center',
+    alignItems: 'center',
   },
   activeCallControls: {
     flexDirection: 'row',

@@ -323,8 +323,8 @@ const ChatsScreen = ({ navigation }) => {
             <Text
               style={[
                 styles.chipText,
-                { color: filterType === type ? colors.accentText : colors.textSecondary },
                 filterType === type && styles.chipTextActive,
+                { color: filterType === type ? colors.accentText : colors.textSecondary },
               ]}
             >
               {type}
@@ -436,6 +436,7 @@ const ChatsScreen = ({ navigation }) => {
             />
           </View>
         </View>
+        {showCreateGroupModal && <Toast />}
       </Modal>
     </SafeAreaView>
   );
@@ -518,7 +519,6 @@ const styles = StyleSheet.create({
     fontWeight: '600',
   },
   chipTextActive: {
-    color: '#a8f5c8',
     fontWeight: '700',
   },
   loadingContainer: { flex: 1, justifyContent: 'center', alignItems: 'center' },

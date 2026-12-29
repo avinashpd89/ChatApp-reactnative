@@ -310,6 +310,7 @@ const CallsScreen = () => {
             )}
           />
         </View>
+        {showContactsModal && <Toast />}
       </Modal>
     </SafeAreaView>
   );

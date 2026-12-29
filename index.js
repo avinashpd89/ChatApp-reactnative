@@ -30,6 +30,7 @@ setBackgroundMessageHandler(messagingInstance, async remoteMessage => {
   const isCall = data.type === 'call' || data.type === 'group-call';
 
   if (isCall) {
+    await savePendingCallAction('open', data);
     await displayIncomingCallNotification(data);
   } else if (!remoteMessage?.notification) {
     // Only display if FCM didn't already include a system notification block

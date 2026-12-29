@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   View,
   TextInput,
@@ -12,8 +12,11 @@ import {
   Keyboard,
 } from 'react-native';
 import { launchImageLibrary, launchCamera } from 'react-native-image-picker';
+import Ionicons from 'react-native-vector-icons/Ionicons';
 import useSendMessage from '../context/useSendMessage';
+import { useAuth } from '../context/Authprovider';
 import { useTheme } from '../context/ThemeContext';
+import useConversation from '../zustand/useConversation';
 import EmojiPicker from './EmojiPicker';
 
 const FileSendIcon = require('../assets/File send icon.png');
@@ -21,20 +24,62 @@ const MessageSendButtonIcon = require('../assets/MessageSendButton.png');
 const CameraIcon = require('../assets/camera.png');
 const MicOpenIcon = require('../assets/Mic open.png');
 
-const MessageInput = () => {
+const MessageInput = ({ replyingTo, onCancelReply }) => {
   const [message, setMessage] = useState('');
   const [showAttachMenu, setShowAttachMenu] = useState(false);
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
+  const inputRef = useRef(null);
   const { loading, sendMessages } = useSendMessage();
-  const { colors } = useTheme();
+  const { selectedConversation } = useConversation();
+  const [authUser] = useAuth();
+  const { colors, isDark } = useTheme();
+
+  useEffect(() => {
+    if (replyingTo) {
+      setShowEmojiPicker(false);
+      setTimeout(() => {
+        inputRef.current?.focus();
+      }, 120);
+    }
+  }, [replyingTo]);
 
   const isTyping = message.trim().length > 0 || message.length > 0;
+
+  const buildReplyPayload = () => {
+    if (!replyingTo?._id) return null;
+    const isReplyMine = replyingTo.senderId === authUser?.user?._id;
+    let senderName = isReplyMine ? 'You' : selectedConversation?.name || 'User';
+
+    if (!isReplyMine && selectedConversation?.isGroup && selectedConversation?.members) {
+      const found = selectedConversation.members.find(
+        (m) => m._id?.toString() === replyingTo.senderId?.toString()
+      );
+      if (found?.name) senderName = found.name;
+    }
+
+    return {
+      messageId: replyingTo._id,
+      senderId: replyingTo.senderId,
+      senderName,
+      message:
+        replyingTo.messageType === 'text'
+          ? replyingTo.message
+          : replyingTo.messageType === 'image'
+          ? 'Photo'
+          : replyingTo.messageType === 'video'
+          ? 'Video'
+          : replyingTo.message,
+      messageType: replyingTo.messageType || 'text',
+    };
+  };
 
   const handleSend = async () => {
     if (message.trim() === '' || loading) return;
     const msgToSend = message.trim();
+    const replyPayload = buildReplyPayload();
     setMessage('');
-    await sendMessages(msgToSend);
+    if (onCancelReply) onCancelReply();
+    await sendMessages(msgToSend, 'text', replyPayload ? { replyTo: replyPayload } : {});
   };
 
   const handleToggleEmoji = () => {
@@ -77,7 +122,9 @@ const MessageInput = () => {
     if (result.assets && result.assets[0]) {
       const asset = result.assets[0];
       const base64Data = `data:${asset.type};base64,${asset.base64}`;
-      await sendMessages(base64Data, 'image');
+      const replyPayload = buildReplyPayload();
+      if (onCancelReply) onCancelReply();
+      await sendMessages(base64Data, 'image', replyPayload ? { replyTo: replyPayload } : {});
     }
   };
 
@@ -92,12 +139,93 @@ const MessageInput = () => {
     if (result.assets && result.assets[0]) {
       const asset = result.assets[0];
       const base64Data = `data:${asset.type};base64,${asset.base64}`;
-      await sendMessages(base64Data, 'image');
+      const replyPayload = buildReplyPayload();
+      if (onCancelReply) onCancelReply();
+      await sendMessages(base64Data, 'image', replyPayload ? { replyTo: replyPayload } : {});
     }
   };
 
+  const isReplyMine = replyingTo?.senderId === authUser?.user?._id;
+  let replySenderLabel = isReplyMine ? 'You' : selectedConversation?.name || 'Message';
+  if (replyingTo && !isReplyMine && selectedConversation?.isGroup && selectedConversation?.members) {
+    const found = selectedConversation.members.find(
+      (m) => m._id?.toString() === replyingTo.senderId?.toString()
+    );
+    if (found?.name) replySenderLabel = found.name;
+  }
+
+  const replyAccentColor = isReplyMine
+    ? (isDark ? '#25d366' : '#008069')
+    : (isDark ? '#53bdeb' : '#0284c7');
+
   return (
     <View style={[styles.wrapper, { backgroundColor: colors.chatBackground }]}>
+      {/* Reply Preview Bar */}
+      {replyingTo && (
+        <View style={[styles.replyBar, { backgroundColor: colors.surface }]}>
+          <View
+            style={[
+              styles.replyAccentBar,
+              { backgroundColor: replyAccentColor },
+            ]}
+          />
+          <View style={styles.replyContent}>
+            <Text
+              style={[
+                styles.replySenderName,
+                { color: replyAccentColor },
+              ]}
+              numberOfLines={1}
+            >
+              {replySenderLabel}
+            </Text>
+            <View style={styles.replySnippetRow}>
+              {replyingTo.messageType === 'image' && (
+                <Ionicons
+                  name="image"
+                  size={14}
+                  color={colors.textSecondary}
+                  style={{ marginRight: 4 }}
+                />
+              )}
+              {replyingTo.messageType === 'video' && (
+                <Ionicons
+                  name="videocam"
+                  size={14}
+                  color={colors.textSecondary}
+                  style={{ marginRight: 4 }}
+                />
+              )}
+              <Text
+                style={[styles.replySnippetText, { color: colors.textSecondary }]}
+                numberOfLines={1}
+              >
+                {replyingTo.messageType === 'image'
+                  ? 'Photo'
+                  : replyingTo.messageType === 'video'
+                  ? 'Video'
+                  : replyingTo.message}
+              </Text>
+            </View>
+          </View>
+          {replyingTo.messageType === 'image' &&
+            replyingTo.message?.startsWith('data:image') && (
+              <Image
+                source={{ uri: replyingTo.message }}
+                style={styles.replyThumb}
+                resizeMode="cover"
+              />
+            )}
+          <TouchableOpacity
+            style={styles.replyCloseBtn}
+            onPress={onCancelReply}
+            hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+          >
+            <Ionicons name="close" size={20} color={colors.textSecondary} />
+          </TouchableOpacity>
+        </View>
+      )}
+
       <View style={[styles.container, { backgroundColor: colors.chatBackground }]}>
         {/* Input Pill Container */}
         <View style={[styles.inputContainer, { backgroundColor: colors.surface }]}>
@@ -107,6 +235,7 @@ const MessageInput = () => {
           </TouchableOpacity>
 
           <TextInput
+            ref={inputRef}
             style={[styles.input, { color: colors.text }]}
             placeholder="Message"
             placeholderTextColor={colors.textSecondary}
@@ -189,6 +318,47 @@ const MessageInput = () => {
 const styles = StyleSheet.create({
   wrapper: {
     backgroundColor: '#0b141a',
+  },
+  replyBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginHorizontal: 8,
+    marginTop: 6,
+    borderRadius: 10,
+    overflow: 'hidden',
+    paddingRight: 6,
+    minHeight: 52,
+  },
+  replyAccentBar: {
+    width: 4,
+    alignSelf: 'stretch',
+  },
+  replyContent: {
+    flex: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+  },
+  replySenderName: {
+    fontSize: 13,
+    fontWeight: '700',
+    marginBottom: 2,
+  },
+  replySnippetRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  replySnippetText: {
+    fontSize: 13,
+    flexShrink: 1,
+  },
+  replyThumb: {
+    width: 42,
+    height: 42,
+    borderRadius: 6,
+    marginRight: 4,
+  },
+  replyCloseBtn: {
+    padding: 6,
   },
   container: {
     flexDirection: 'row',
