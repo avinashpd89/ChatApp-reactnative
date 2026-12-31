@@ -59,11 +59,25 @@ const CallModal = () => {
     isCameraOff,
     isSpeakerOn,
     isFrontCamera,
+    isScreenSharing,
+    remoteScreenSharing,
+    remoteSharingName,
+    showScreenSharePicker,
+    confirmScreenShare,
+    cancelScreenSharePicker,
+    incomingVideoSwitch,
+    requestVideoSwitch,
+    acceptVideoSwitch,
+    declineVideoSwitch,
+    startScreenShare,
+    stopScreenShare,
     callDuration,
     formatDuration,
     isCallActive,
     localStreamURL,
     remoteStreamURL,
+    localVideoVersion,
+    remoteVideoVersion,
     answerCall,
     rejectCall,
     endCall,
@@ -263,6 +277,7 @@ const CallModal = () => {
   const isIncoming = !callAccepted && !!call?.isReceivingCall && !isCalling;
   const isOutgoing = isCalling && !callAccepted;
   const isVideo = callType === 'video';
+  const showVideoLayout = (isVideo || remoteScreenSharing || isScreenSharing) && callAccepted;
 
   // Ensure no duplicate heads-up notification banner remains on top of the full-screen call UI
   useEffect(() => {
@@ -318,21 +333,40 @@ const CallModal = () => {
   });
 
   return (
-    <Modal visible={isCallActive} animationType="slide" transparent={false}>
+    <Modal visible={isCallActive} animationType="none" transparent={false}>
       <StatusBar
         barStyle="light-content"
         backgroundColor={isIncoming ? '#0c3d35' : '#0b141a'}
       />
       <View style={[styles.container, isIncoming && styles.incomingContainer]}>
         {/* Background / Main View */}
-        {isVideo && callAccepted ? (
-          /* Video Call View */
+        {isScreenSharing && callAccepted ? (
+          /* WhatsApp-style Local Screen Sharing View */
+          <View style={styles.sharingOverlay}>
+            <View style={styles.sharingHeader}>
+              <MaterialCommunityIcons name="lock" size={14} color="#a8f5c8" />
+              <Text style={styles.sharingHeaderText}>End-to-end encrypted</Text>
+            </View>
+            <View style={styles.sharingCenter}>
+              <Text style={styles.sharingTitle}>You're sharing your screen</Text>
+              <TouchableOpacity
+                style={styles.stopSharingBtn}
+                onPress={stopScreenShare}
+                activeOpacity={0.85}
+              >
+                <Text style={styles.stopSharingBtnText}>Stop sharing</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        ) : showVideoLayout ? (
+          /* Video / Screen Share Call View */
           <View style={styles.videoContainer}>
-            {remoteStreamURL ? (
+            {remoteStreamURL && (isVideo || remoteScreenSharing) ? (
               <RTCView
+                key={`remote-video-${remoteVideoVersion}`}
                 streamURL={remoteStreamURL}
                 style={styles.remoteVideo}
-                objectFit="cover"
+                objectFit={remoteScreenSharing ? 'contain' : 'cover'}
               />
             ) : (
               <View style={styles.remoteVideo}>
@@ -345,16 +379,26 @@ const CallModal = () => {
               </View>
             )}
 
-            {/* Local Video Pip */}
-            {localStreamURL && !isCameraOff && (
+            {remoteScreenSharing && (
+              <View style={styles.screenShareBadge}>
+                <MaterialIcons name="screen-share" size={14} color="#fff" />
+                <Text style={styles.screenShareBadgeText}>
+                  {remoteSharingName || displayName} is sharing screen
+                </Text>
+              </View>
+            )}
+
+            {/* Local Video / Screen Preview Pip */}
+            {localStreamURL && (isScreenSharing || (isVideo && !isCameraOff)) && (
               <View style={styles.localVideoPip}>
                 <RTCView
+                  key={`local-video-${localVideoVersion}`}
                   streamURL={localStreamURL}
                   style={styles.pipImage}
-                  objectFit="cover"
+                  objectFit={isScreenSharing ? 'contain' : 'cover'}
                   zOrder={1}
                 />
-                <Text style={styles.pipText}>You</Text>
+                <Text style={styles.pipText}>{isScreenSharing ? 'Screen' : 'You'}</Text>
               </View>
             )}
           </View>
@@ -388,7 +432,7 @@ const CallModal = () => {
         )}
 
         {/* Video Mode Top Bar (when accepted) */}
-        {isVideo && callAccepted && (
+        {isVideo && callAccepted && !isScreenSharing && (
           <View style={styles.videoTopBar}>
             <Text style={styles.videoCallerName} numberOfLines={1}>{displayName}</Text>
             <Text style={styles.videoTimer}>{formatDuration(callDuration)}</Text>
@@ -473,8 +517,8 @@ const CallModal = () => {
                 />
               </TouchableOpacity>
 
-              {/* Video Toggle (if video call) */}
-              {isVideo && (
+              {/* Video Toggle (video call) OR Switch-to-Video Request (audio call) */}
+              {isVideo ? (
                 <TouchableOpacity
                   style={[styles.controlBtn, isCameraOff && styles.controlBtnActive]}
                   onPress={toggleCamera}
@@ -485,7 +529,19 @@ const CallModal = () => {
                     resizeMode="contain"
                   />
                 </TouchableOpacity>
-              )}
+              ) : callAccepted ? (
+                <TouchableOpacity
+                  style={styles.controlBtn}
+                  onPress={requestVideoSwitch}
+                  activeOpacity={0.8}
+                >
+                  <Image
+                    source={VideocallIcon}
+                    style={[styles.controlBtnIcon, { tintColor: '#fff' }]}
+                    resizeMode="contain"
+                  />
+                </TouchableOpacity>
+              ) : null}
 
               {/* Mute / Unmute Mic Toggle */}
               <TouchableOpacity
@@ -503,6 +559,21 @@ const CallModal = () => {
               {isVideo && (
                 <TouchableOpacity style={styles.controlBtn} onPress={toggleFrontCamera}>
                   <Ionicons name="camera-reverse-outline" size={22} color="#fff" />
+                </TouchableOpacity>
+              )}
+
+              {/* Screen Share Toggle */}
+              {callAccepted && (
+                <TouchableOpacity
+                  style={[styles.controlBtn, isScreenSharing && styles.controlBtnScreenShare]}
+                  onPress={startScreenShare}
+                  activeOpacity={0.8}
+                >
+                  <MaterialIcons
+                    name={isScreenSharing ? 'stop-screen-share' : 'screen-share'}
+                    size={22}
+                    color="#fff"
+                  />
                 </TouchableOpacity>
               )}
 
@@ -590,6 +661,85 @@ const CallModal = () => {
               </View>
             </View>
           </KeyboardAvoidingView>
+        </Modal>
+
+        {/* Incoming Switch-to-Video Request Modal */}
+        <Modal
+          visible={!!incomingVideoSwitch}
+          transparent
+          animationType="fade"
+          onRequestClose={declineVideoSwitch}
+        >
+          <View style={styles.screenShareModalOverlay}>
+            <View style={styles.screenShareModalCard}>
+              <View style={styles.screenShareModalIconWrap}>
+                <MaterialIcons name="videocam" size={28} color="#25d366" />
+              </View>
+              <Text style={styles.screenShareModalTitle}>
+                Switch to video call?
+              </Text>
+              <Text style={styles.screenShareModalDesc}>
+                {incomingVideoSwitch?.fromName || displayName} wants to switch this audio call to a video call.
+              </Text>
+              <View style={styles.screenShareModalActions}>
+                <TouchableOpacity
+                  style={styles.screenShareCancelBtn}
+                  onPress={declineVideoSwitch}
+                  activeOpacity={0.8}
+                >
+                  <Text style={styles.screenShareCancelText}>DECLINE</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[styles.screenShareStartBtn, { backgroundColor: '#25d366' }]}
+                  onPress={acceptVideoSwitch}
+                  activeOpacity={0.85}
+                >
+                  <Text style={[styles.screenShareStartText, { color: '#0b141a' }]}>
+                    ACCEPT
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </View>
+        </Modal>
+
+        {/* Screen Share Confirmation Modal (WhatsApp-style dialog) */}
+        <Modal
+          visible={!!showScreenSharePicker}
+          transparent
+          animationType="fade"
+          onRequestClose={cancelScreenSharePicker}
+        >
+          <View style={styles.screenShareModalOverlay}>
+            <View style={styles.screenShareModalCard}>
+              <View style={styles.screenShareModalIconWrap}>
+                <MaterialIcons name="cast" size={26} color="#9eb4d6" />
+              </View>
+              <Text style={styles.screenShareModalTitle}>
+                Start recording or casting?
+              </Text>
+              <Text style={styles.screenShareModalDesc}>
+                Your entire screen will be visible to everyone in this call while sharing, including passwords, notifications, photos, and messages.
+              </Text>
+
+              <View style={styles.screenShareModalActions}>
+                <TouchableOpacity
+                  style={styles.screenShareCancelBtn}
+                  onPress={cancelScreenSharePicker}
+                  activeOpacity={0.8}
+                >
+                  <Text style={styles.screenShareCancelText}>CANCEL</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={styles.screenShareStartBtn}
+                  onPress={() => confirmScreenShare(true)}
+                  activeOpacity={0.85}
+                >
+                  <Text style={styles.screenShareStartText}>START NOW</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </View>
         </Modal>
 
         {/* Add User Picker Modal (Max 6 participants) */}
@@ -722,6 +872,162 @@ const styles = StyleSheet.create({
   videoOverlayDark: {
     ...StyleSheet.absoluteFillObject,
     backgroundColor: 'rgba(0,0,0,0.3)',
+  },
+  screenShareBadge: {
+    position: 'absolute',
+    top: 100,
+    left: 20,
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: 'rgba(22, 163, 74, 0.9)',
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 16,
+    zIndex: 20,
+  },
+  screenShareBadgeText: {
+    color: '#fff',
+    fontSize: 12,
+    fontWeight: '600',
+    marginLeft: 6,
+  },
+  controlBtnScreenShare: {
+    backgroundColor: '#16a34a',
+  },
+  sharingOverlay: {
+    flex: 1,
+    backgroundColor: '#1f2023',
+    paddingTop: 50,
+    paddingBottom: 140,
+    alignItems: 'center',
+  },
+  sharingHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginBottom: 20,
+  },
+  sharingHeaderText: {
+    color: '#d1d5db',
+    fontSize: 13,
+    fontWeight: '500',
+    marginLeft: 6,
+  },
+  sharingCenter: {
+    flex: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  sharingTitle: {
+    color: '#ffffff',
+    fontSize: 18,
+    fontWeight: '600',
+    marginBottom: 18,
+  },
+  stopSharingBtn: {
+    backgroundColor: '#ef4444',
+    paddingHorizontal: 26,
+    paddingVertical: 11,
+    borderRadius: 24,
+  },
+  stopSharingBtnText: {
+    color: '#ffffff',
+    fontSize: 15,
+    fontWeight: '600',
+  },
+  screenShareModalOverlay: {
+    flex: 1,
+    backgroundColor: 'rgba(0, 0, 0, 0.65)',
+    justifyContent: 'center',
+    alignItems: 'center',
+    paddingHorizontal: 24,
+  },
+  screenShareModalCard: {
+    width: '100%',
+    maxWidth: 360,
+    backgroundColor: '#2d2e32',
+    borderRadius: 24,
+    paddingHorizontal: 24,
+    paddingTop: 24,
+    paddingBottom: 20,
+    alignItems: 'center',
+  },
+  screenShareModalIconWrap: {
+    marginBottom: 14,
+  },
+  screenShareModalTitle: {
+    color: '#f3f4f6',
+    fontSize: 20,
+    fontWeight: '600',
+    textAlign: 'center',
+    marginBottom: 10,
+  },
+  screenShareModalDesc: {
+    color: '#b0b5bd',
+    fontSize: 13.5,
+    lineHeight: 19,
+    textAlign: 'center',
+    marginBottom: 18,
+  },
+  screenShareOptionRow: {
+    width: '100%',
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#36383d',
+    borderWidth: 1,
+    borderColor: 'transparent',
+    borderRadius: 14,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    marginBottom: 10,
+  },
+  screenShareOptionRowActive: {
+    backgroundColor: '#3c4352',
+    borderColor: '#9eb4d6',
+  },
+  screenShareOptionText: {
+    flex: 1,
+    color: '#d1d5db',
+    fontSize: 15,
+    fontWeight: '500',
+    marginLeft: 12,
+  },
+  screenShareOptionTextActive: {
+    color: '#ffffff',
+  },
+  screenShareModalActions: {
+    width: '100%',
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginTop: 14,
+    gap: 12,
+  },
+  screenShareCancelBtn: {
+    flex: 1,
+    borderWidth: 1,
+    borderColor: '#7b808a',
+    borderRadius: 22,
+    paddingVertical: 11,
+    alignItems: 'center',
+  },
+  screenShareCancelText: {
+    color: '#d1d5db',
+    fontSize: 13,
+    fontWeight: '600',
+    letterSpacing: 0.5,
+  },
+  screenShareStartBtn: {
+    flex: 1,
+    backgroundColor: '#d9e3f5',
+    borderRadius: 22,
+    paddingVertical: 11,
+    alignItems: 'center',
+  },
+  screenShareStartText: {
+    color: '#1b1d21',
+    fontSize: 13,
+    fontWeight: '700',
+    letterSpacing: 0.5,
   },
   localVideoPip: {
     position: 'absolute',

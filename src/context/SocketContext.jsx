@@ -1,4 +1,5 @@
 import { createContext, useContext, useEffect, useState } from "react";
+import { AppState } from "react-native";
 import { useAuth } from "./Authprovider";
 import useConversation from "../zustand/useConversation.js";
 import io from "socket.io-client";
@@ -23,9 +24,19 @@ export const SocketProvider = ({ children }) => {
         query: {
           userId: authUser.user._id,
         },
+        reconnection: true,
+        reconnectionAttempts: Infinity,
+        reconnectionDelay: 1000,
+        reconnectionDelayMax: 5000,
       });
 
       setSocket(socket);
+
+      const appStateSub = AppState.addEventListener("change", (nextState) => {
+        if (nextState === "active" && !socket.connected) {
+          socket.connect();
+        }
+      });
 
       socket.on("getOnlineUsers", (users) => {
         setOnlineUsers(users);
@@ -83,7 +94,10 @@ export const SocketProvider = ({ children }) => {
         }
       });
 
-      return () => socket.close();
+      return () => {
+        appStateSub.remove();
+        socket.close();
+      };
     } else {
       if (socket) {
         socket.close();

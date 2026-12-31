@@ -14,7 +14,7 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Authprovider, useAuth } from './context/Authprovider';
 import { SocketProvider } from './context/SocketContext';
-import { CallProvider } from './context/CallContext';
+import { CallProvider, useCall } from './context/CallContext';
 import { ThemeProvider, useTheme } from './context/ThemeContext';
 import AppNavigator from './navigation/AppNavigator';
 import CallModal from './components/CallModal';
@@ -30,6 +30,7 @@ const OVERLAY_PROMPT_DISMISSED_KEY = 'overlayPermissionPromptDismissed';
 function ThemedAppContent(): React.JSX.Element {
   const { isDark, colors } = useTheme();
   const [authUser] = useAuth();
+  const { hideAppDuringCall } = useCall();
   const [showOverlayPrompt, setShowOverlayPrompt] = useState(false);
 
   useEffect(() => {
@@ -86,11 +87,15 @@ function ThemedAppContent(): React.JSX.Element {
   return (
     <>
       <StatusBar
-        barStyle={isDark ? 'light-content' : 'dark-content'}
-        backgroundColor="transparent"
-        translucent
+        barStyle={hideAppDuringCall || isDark ? 'light-content' : 'dark-content'}
+        backgroundColor={hideAppDuringCall ? '#0c3d35' : 'transparent'}
+        translucent={!hideAppDuringCall}
       />
-      <AppNavigator />
+      {!hideAppDuringCall ? (
+        <AppNavigator />
+      ) : (
+        <View style={styles.incomingCallBackdrop} />
+      )}
       <CallModal />
 
       <Modal
@@ -131,6 +136,10 @@ function ThemedAppContent(): React.JSX.Element {
 }
 
 const styles = StyleSheet.create({
+  incomingCallBackdrop: {
+    flex: 1,
+    backgroundColor: '#0c3d35',
+  },
   overlayBackdrop: {
     flex: 1,
     backgroundColor: 'rgba(0,0,0,0.65)',

@@ -30,6 +30,26 @@ try {
   console.log('[polyfills] react-native-quick-crypto unavailable:', err?.message || err);
 }
 
+// Fallback to libsignal's bundled pure-JS msrcrypto if crypto.subtle is still missing
+// (e.g. when react-native-quick-crypto native module is unavailable or throws on load).
+if (!global.crypto || !global.crypto.subtle) {
+  try {
+    const msrcrypto = require('@privacyresearch/libsignal-protocol-typescript/lib/msrcrypto');
+    const existingGetRandomValues = global.crypto?.getRandomValues;
+    if (!global.crypto) {
+      global.crypto = msrcrypto;
+    } else if (msrcrypto?.subtle) {
+      global.crypto.subtle = msrcrypto.subtle;
+    }
+    if (global.crypto && !global.crypto.getRandomValues) {
+      global.crypto.getRandomValues = existingGetRandomValues || msrcrypto?.getRandomValues;
+    }
+    console.log('[polyfills] Using msrcrypto fallback for crypto.subtle');
+  } catch (fallbackErr) {
+    console.log('[polyfills] msrcrypto fallback failed:', fallbackErr?.message || fallbackErr);
+  }
+}
+
 // Polyfill btoa and atob
 if (typeof global.btoa === 'undefined') {
   global.btoa = (str) => Buffer.from(str, 'binary').toString('base64');

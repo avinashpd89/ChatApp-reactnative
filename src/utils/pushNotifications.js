@@ -111,9 +111,13 @@ export async function displayIncomingCallNotification(data = {}) {
       NativeModules.AudioRouter?.playRingtone?.().catch(() => {});
       // Attempt to launch the full-screen incoming call interface directly
       if (AppState.currentState !== 'active') {
-        launchedFullScreen = !!(await NativeModules.AudioRouter?.launchIncomingCallScreen?.().catch(
-          () => false,
-        ));
+        launchedFullScreen = !!(await NativeModules.AudioRouter?.launchIncomingCallScreen?.({
+          type: String(data.type || 'call'),
+          callerId: String(data.callerId || ''),
+          callerName: String(data.callerName || 'Unknown'),
+          callType: String(data.callType || 'audio'),
+          roomId: String(data.roomId || ''),
+        }).catch(() => false));
       } else {
         launchedFullScreen = true;
       }

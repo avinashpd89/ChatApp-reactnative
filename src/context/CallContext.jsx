@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useState, useEffect, useRef } from 'react';
-import { AppState, PermissionsAndroid, Platform, NativeModules, Vibration } from 'react-native';
+import { Alert, AppState, PermissionsAndroid, Platform, NativeModules, Vibration } from 'react-native';
 import notifee, { EventType } from '@notifee/react-native';
 const { AudioRouter } = NativeModules;
 import { useSocketContext } from './SocketContext';
@@ -33,18 +33,42 @@ const ICE_SERVERS = {
   ],
 };
 
+const getSyncInitialCallData = () => {
+  try {
+    if (Platform.OS !== 'android') return null;
+    const raw = AudioRouter?.getInitialIncomingCallData?.();
+    if (!raw) return null;
+    const callerId = raw.callerId || raw.roomId;
+    if (!callerId) return null;
+    return {
+      isReceivingCall: true,
+      from: callerId,
+      callerId,
+      name: raw.callerName || 'Unknown',
+      callType: raw.callType || 'audio',
+      roomId: raw.roomId || undefined,
+      isGroup: raw.type === 'group-call',
+    };
+  } catch (_) {
+    return null;
+  }
+};
+
 export const CallProvider = ({ children }) => {
   const { socket, onlineUsers } = useSocketContext();
   const [authUser] = useAuth();
   const { addCallHistory } = useConversation();
 
-  // Call states
-  const [call, setCall] = useState({});
+  const initialCallRef = useRef(getSyncInitialCallData());
+
+  // Call states (initialized synchronously from native intent extras when launched for a call
+  // so the full incoming call UI renders on frame 1 with zero blank screen flash)
+  const [call, setCall] = useState(() => initialCallRef.current || {});
   const [isCalling, setIsCalling] = useState(false);
   const [callStatus, setCallStatus] = useState(null); // 'calling' | 'ringing' | null
   const [callAccepted, setCallAccepted] = useState(false);
   const [callEnded, setCallEnded] = useState(false);
-  const [callType, setCallType] = useState('audio'); // 'audio' | 'video'
+  const [callType, setCallType] = useState(() => initialCallRef.current?.callType || 'audio'); // 'audio' | 'video'
   const [targetUser, setTargetUser] = useState(null);
 
   // Streams
@@ -52,12 +76,19 @@ export const CallProvider = ({ children }) => {
   const [remoteStream, setRemoteStream] = useState(null);
   const [localStreamURL, setLocalStreamURL] = useState(null);
   const [remoteStreamURL, setRemoteStreamURL] = useState(null);
+  const [localVideoVersion, setLocalVideoVersion] = useState(0);
+  const [remoteVideoVersion, setRemoteVideoVersion] = useState(0);
 
   // In-call toggles
   const [isMuted, setIsMuted] = useState(false);
   const [isCameraOff, setIsCameraOff] = useState(false);
   const [isSpeakerOn, setIsSpeakerOn] = useState(false);
   const [isFrontCamera, setIsFrontCamera] = useState(true);
+  const [isScreenSharing, setIsScreenSharing] = useState(false);
+  const [remoteScreenSharing, setRemoteScreenSharing] = useState(false);
+  const [remoteSharingName, setRemoteSharingName] = useState(null);
+  const [showScreenSharePicker, setShowScreenSharePicker] = useState(false);
+  const [incomingVideoSwitch, setIncomingVideoSwitch] = useState(null); // { from, fromName }
   const [callDuration, setCallDuration] = useState(0);
 
   // Group call
@@ -71,11 +102,35 @@ export const CallProvider = ({ children }) => {
   const targetUserRef = useRef(null);
   const localStreamRef = useRef(null);
   const remoteStreamRef = useRef(null);
+  const screenStreamRef = useRef(null);
+  const isScreenSharingRef = useRef(false);
   const pendingAnswerRef = useRef(false);
-  const pendingCallerIdRef = useRef(null);
+  const pendingCallerIdRef = useRef(initialCallRef.current?.callerId || null);
   const signalWaitTimerRef = useRef(null);
   const answerWithOfferRef = useRef(null);
   const callTimeoutRef = useRef(null);
+  const socketRef = useRef(socket);
+  const callNameRef = useRef(call?.name || 'Unknown');
+  const timeoutAlertShownRef = useRef(false);
+  const isGroupCallRef = useRef(false);
+  const groupParticipantsRef = useRef([]);
+  const callSessionIdRef = useRef(0);
+  const isAnsweringRef = useRef(false);
+  const callAcceptedRef = useRef(false);
+  const activeCallRemoteIdRef = useRef(null);
+  const isNativeIncomingCallLaunch = () => {
+    try {
+      return Platform.OS === 'android' && !!AudioRouter?.wasLaunchedForIncomingCall?.();
+    } catch (_) {
+      return false;
+    }
+  };
+
+  const launchedForIncomingCallRef = useRef(
+    !!initialCallRef.current || isNativeIncomingCallLaunch()
+  );
+  const handledPendingCallRef = useRef(!!initialCallRef.current);
+  const [hideAppDuringCall, setHideAppDuringCall] = useState(launchedForIncomingCallRef.current);
 
   // Switch outgoing status from 'calling' -> 'ringing' automatically when callee comes online
   useEffect(() => {
@@ -84,7 +139,27 @@ export const CallProvider = ({ children }) => {
     setCallStatus(isTargetOnline ? 'ringing' : 'calling');
   }, [isCalling, callAccepted, targetUser?._id, onlineUsers]);
 
-  // Auto-cut unanswered calls after 60 seconds on the client side as well
+  useEffect(() => {
+    socketRef.current = socket;
+  }, [socket]);
+
+  useEffect(() => {
+    callNameRef.current = call?.name || 'Unknown';
+  }, [call?.name]);
+
+  useEffect(() => {
+    isGroupCallRef.current = isGroupCall;
+  }, [isGroupCall]);
+
+  useEffect(() => {
+    groupParticipantsRef.current = groupParticipants;
+  }, [groupParticipants]);
+
+  useEffect(() => {
+    callAcceptedRef.current = callAccepted;
+  }, [callAccepted]);
+
+  // Auto-cut unanswered calls after 60 seconds on both calling and receiving sides
   useEffect(() => {
     if (callTimeoutRef.current) {
       clearTimeout(callTimeoutRef.current);
@@ -95,24 +170,26 @@ export const CallProvider = ({ children }) => {
     const isIncomingWaiting = !!call.isReceivingCall && !callAccepted;
 
     if (isOutgoingWaiting || isIncomingWaiting) {
+      timeoutAlertShownRef.current = false;
       callTimeoutRef.current = setTimeout(() => {
+        if (timeoutAlertShownRef.current) return;
+        timeoutAlertShownRef.current = true;
         if (isOutgoingWaiting) {
-          Toast.show({
-            type: 'info',
-            text1: 'No Answer',
-            text2: `${targetUserRef.current?.name || 'User'} did not answer`,
-          });
-          if (socket && targetUserRef.current?._id) {
-            socket.emit('endCall', { to: targetUserRef.current._id });
+          const targetName = targetUserRef.current?.name || targetUserRef.current?.groupName || 'User';
+          const targetId = targetUserRef.current?._id;
+          if (socketRef.current && targetId) {
+            socketRef.current.emit('endCall', { to: targetId });
           }
+          resetCallState();
+          Alert.alert('No Answer', `Call not picked up by ${targetName}`);
         } else {
           Toast.show({
             type: 'info',
             text1: 'Missed Call',
-            text2: `Missed call from ${call.name || 'Unknown'}`,
+            text2: `Missed call from ${callNameRef.current || 'Unknown'}`,
           });
+          resetCallState();
         }
-        resetCallState();
       }, UNANSWERED_CALL_TIMEOUT_MS);
     }
 
@@ -122,7 +199,7 @@ export const CallProvider = ({ children }) => {
         callTimeoutRef.current = null;
       }
     };
-  }, [isCalling, call.isReceivingCall, callAccepted, call.name, socket]);
+  }, [isCalling, call.isReceivingCall, callAccepted]);
 
   useEffect(() => {
     targetUserRef.current = targetUser;
@@ -175,6 +252,8 @@ export const CallProvider = ({ children }) => {
       try {
         peerConnection.current.ontrack = null;
         peerConnection.current.onicecandidate = null;
+        peerConnection.current.oniceconnectionstatechange = null;
+        peerConnection.current.onconnectionstatechange = null;
         peerConnection.current.close();
       } catch (_) {}
       peerConnection.current = null;
@@ -183,6 +262,8 @@ export const CallProvider = ({ children }) => {
     setRemoteStream(null);
     setLocalStreamURL(null);
     setRemoteStreamURL(null);
+    setLocalVideoVersion(0);
+    setRemoteVideoVersion(0);
   };
 
   // Get local media stream (camera / mic)
@@ -244,6 +325,18 @@ export const CallProvider = ({ children }) => {
       console.log('Incoming call received from:', callerName, from, incomingType);
 
       const resolvedCallerId = callerId || from;
+
+      // Ignore duplicate replayed callUser events if we are already answering or in an active
+      // call with this same caller (prevents resetting WebRTC state mid-handshake).
+      if (
+        (callAcceptedRef.current || isAnsweringRef.current) &&
+        activeCallRemoteIdRef.current &&
+        activeCallRemoteIdRef.current === resolvedCallerId
+      ) {
+        console.log('Ignoring duplicate callUser replay for active call with:', resolvedCallerId);
+        return;
+      }
+
       const newCall = {
         isReceivingCall: true,
         from, // Caller ID / Socket ID for return signal
@@ -277,6 +370,8 @@ export const CallProvider = ({ children }) => {
 
       // Show heads-up/full-screen banner when app is minimized so user sees Answer/Decline UI
       if (AppState.currentState !== 'active') {
+        launchedForIncomingCallRef.current = true;
+        setHideAppDuringCall(true);
         displayIncomingCallNotification({
           type: 'call',
           callerId: resolvedCallerId,
@@ -304,14 +399,28 @@ export const CallProvider = ({ children }) => {
     // Call accepted by remote party
     const onCallAccepted = async (signal) => {
       console.log('Call accepted by remote user');
+      if (callTimeoutRef.current) {
+        clearTimeout(callTimeoutRef.current);
+        callTimeoutRef.current = null;
+      }
       setCallAccepted(true);
+      callAcceptedRef.current = true;
       setIsCalling(false);
       startDurationTimer();
 
-      if (peerConnection.current && signal) {
+      const pc = peerConnection.current;
+      if (pc && signal?.sdp) {
+        if (pc.signalingState !== 'have-local-offer') {
+          console.log('Skipping setRemoteDescription, unexpected signalingState:', pc.signalingState);
+          return;
+        }
         try {
-          const remoteDesc = new RTCSessionDescription(signal);
-          await peerConnection.current.setRemoteDescription(remoteDesc);
+          const remoteDesc = new RTCSessionDescription({
+            type: signal.type || 'answer',
+            sdp: signal.sdp,
+          });
+          await pc.setRemoteDescription(remoteDesc);
+          console.log('Remote description (answer) set successfully');
         } catch (e) {
           console.error('Error setting remote description on callAccepted:', e);
         }
@@ -331,6 +440,13 @@ export const CallProvider = ({ children }) => {
 
     // Call ended by remote party
     const onCallEnded = () => {
+      // In a multi-user group call (3+ participants), one user cutting should only remove
+      // that user and let the remaining participants continue the call.
+      if (isGroupCallRef.current && groupParticipantsRef.current.length > 2) {
+        console.log('Ignoring endCall during active multi-user group call');
+        Toast.show({ type: 'info', text1: 'A participant left the call' });
+        return;
+      }
       console.log('Call ended by remote user');
       Toast.show({ type: 'info', text1: 'Call Ended' });
       resetCallState();
@@ -339,15 +455,24 @@ export const CallProvider = ({ children }) => {
     // Unanswered call timed out after 60s on server
     const onCallTimeout = ({ reason } = {}) => {
       console.log('Call timed out:', reason);
-      Toast.show({
-        type: 'info',
-        text1: reason === 'missed' ? 'Missed Call' : 'No Answer',
-        text2:
-          reason === 'missed'
-            ? 'You missed an incoming call'
-            : `${targetUserRef.current?.name || 'User'} did not answer`,
-      });
-      resetCallState();
+      if (callTimeoutRef.current) {
+        clearTimeout(callTimeoutRef.current);
+        callTimeoutRef.current = null;
+      }
+      if (timeoutAlertShownRef.current) return;
+      timeoutAlertShownRef.current = true;
+      if (reason === 'missed') {
+        Toast.show({
+          type: 'info',
+          text1: 'Missed Call',
+          text2: 'You missed an incoming call',
+        });
+        resetCallState();
+      } else {
+        const targetName = targetUserRef.current?.name || targetUserRef.current?.groupName || 'User';
+        resetCallState();
+        Alert.alert('No Answer', `Call not picked up by ${targetName}`);
+      }
     };
 
     // Missed call received (real-time or queued while offline)
@@ -383,6 +508,8 @@ export const CallProvider = ({ children }) => {
       setGroupParticipants(participants || []);
 
       if (AppState.currentState !== 'active') {
+        launchedForIncomingCallRef.current = true;
+        setHideAppDuringCall(true);
         displayIncomingCallNotification({
           type: 'group-call',
           roomId,
@@ -416,6 +543,79 @@ export const CallProvider = ({ children }) => {
       );
     };
 
+    const onScreenShareStatus = ({ userId: sharingUserId, isSharing }) => {
+      setRemoteScreenSharing(!!isSharing);
+      if (isSharing && sharingUserId) {
+        const participant = groupParticipantsRef.current.find((p) => p.userId === sharingUserId);
+        setRemoteSharingName(participant?.name || null);
+      } else {
+        setRemoteSharingName(null);
+      }
+    };
+
+    const onRenegotiateOffer = async ({ from, offer }) => {
+      const pc = peerConnection.current;
+      if (!pc || !offer?.sdp) return;
+      try {
+        await pc.setRemoteDescription(
+          new RTCSessionDescription({ type: offer.type || 'offer', sdp: offer.sdp })
+        );
+        // Ensure any video transceiver with a local track sends & receives video
+        if (typeof pc.getTransceivers === 'function') {
+          pc.getTransceivers().forEach((t) => {
+            if (
+              t?.sender?.track?.kind === 'video' &&
+              t.direction !== 'sendrecv'
+            ) {
+              try {
+                t.direction = 'sendrecv';
+              } catch (_) {}
+            }
+          });
+        }
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        const completeAnswer = await waitForCompleteSdp(pc, 4000);
+        if (completeAnswer?.sdp && from) {
+          socket.emit('renegotiate-answer', { to: from, answer: completeAnswer });
+        }
+      } catch (err) {
+        console.error('Error handling renegotiate-offer:', err);
+      }
+    };
+
+    const onRenegotiateAnswer = async ({ answer }) => {
+      const pc = peerConnection.current;
+      if (!pc || !answer?.sdp) return;
+      try {
+        if (pc.signalingState === 'have-local-offer') {
+          await pc.setRemoteDescription(
+            new RTCSessionDescription({ type: answer.type || 'answer', sdp: answer.sdp })
+          );
+        }
+      } catch (err) {
+        console.error('Error handling renegotiate-answer:', err);
+      }
+    };
+
+    const onVideoSwitchRequest = ({ from, fromName }) => {
+      if (!from) return;
+      setIncomingVideoSwitch({ from, fromName: fromName || 'User' });
+    };
+
+    const onVideoSwitchResponse = async ({ from, accepted }) => {
+      if (!accepted) {
+        Toast.show({
+          type: 'info',
+          text1: 'Video Call Declined',
+          text2: 'The other user stayed on audio call',
+        });
+        return;
+      }
+      // Requester adds camera track and sends renegotiate-offer (acceptor already added theirs)
+      await upgradeCallToVideo(from, true);
+    };
+
     socket.on('callUser', onCallUser);
     socket.on('callAccepted', onCallAccepted);
     socket.on('callRejected', onCallRejected);
@@ -426,6 +626,11 @@ export const CallProvider = ({ children }) => {
     socket.on('group-call-full', onGroupCallFull);
     socket.on('user-joined-call', onUserJoinedCall);
     socket.on('user-left-call', onUserLeftCall);
+    socket.on('screen-share-status', onScreenShareStatus);
+    socket.on('renegotiate-offer', onRenegotiateOffer);
+    socket.on('renegotiate-answer', onRenegotiateAnswer);
+    socket.on('video-switch-request', onVideoSwitchRequest);
+    socket.on('video-switch-response', onVideoSwitchResponse);
 
     return () => {
       socket.off('callUser', onCallUser);
@@ -438,8 +643,13 @@ export const CallProvider = ({ children }) => {
       socket.off('group-call-full', onGroupCallFull);
       socket.off('user-joined-call', onUserJoinedCall);
       socket.off('user-left-call', onUserLeftCall);
+      socket.off('screen-share-status', onScreenShareStatus);
+      socket.off('renegotiate-offer', onRenegotiateOffer);
+      socket.off('renegotiate-answer', onRenegotiateAnswer);
+      socket.off('video-switch-request', onVideoSwitchRequest);
+      socket.off('video-switch-response', onVideoSwitchResponse);
     };
-  }, [socket, authUser?.user?._id, targetUser]);
+  }, [socket, authUser?.user?._id]);
 
   // Duration Timer
   const startDurationTimer = () => {
@@ -467,7 +677,30 @@ export const CallProvider = ({ children }) => {
     }
   };
 
+  const cleanupScreenShareMedia = () => {
+    if (screenStreamRef.current) {
+      try {
+        screenStreamRef.current.getTracks().forEach((track) => {
+          try {
+            track.onended = null;
+            track.stop();
+          } catch (_) {}
+        });
+      } catch (_) {}
+      screenStreamRef.current = null;
+    }
+  };
+
   const resetCallState = () => {
+    const shouldCloseApp = launchedForIncomingCallRef.current;
+    callSessionIdRef.current += 1;
+    isAnsweringRef.current = false;
+    callAcceptedRef.current = false;
+    activeCallRemoteIdRef.current = null;
+    isScreenSharingRef.current = false;
+    cleanupScreenShareMedia();
+    launchedForIncomingCallRef.current = false;
+    handledPendingCallRef.current = false;
     clearSignalWait();
     if (callTimeoutRef.current) {
       clearTimeout(callTimeoutRef.current);
@@ -479,6 +712,9 @@ export const CallProvider = ({ children }) => {
     cleanupStreams();
     if (AudioRouter) {
       AudioRouter.resetAudioMode().catch(() => {});
+      if (!shouldCloseApp && AudioRouter.clearPendingCallData) {
+        AudioRouter.clearPendingCallData().catch(() => {});
+      }
     }
     setCall({});
     setIsCalling(false);
@@ -492,7 +728,18 @@ export const CallProvider = ({ children }) => {
     setIsMuted(false);
     setIsCameraOff(false);
     setIsSpeakerOn(false);
+    setIsScreenSharing(false);
+    setRemoteScreenSharing(false);
+    setRemoteSharingName(null);
+    setShowScreenSharePicker(false);
+    setIncomingVideoSwitch(null);
     setCallDuration(0);
+
+    if (shouldCloseApp && Platform.OS === 'android' && AudioRouter?.closeAppAfterCall) {
+      AudioRouter.closeAppAfterCall().catch(() => {});
+    } else {
+      setHideAppDuringCall(false);
+    }
   };
 
   // Wait for ICE gathering to finish using onicecandidate (more reliable in react-native-webrtc)
@@ -512,6 +759,7 @@ export const CallProvider = ({ children }) => {
       let finished = false;
       let idleTimer = null;
       let hasCandidate = false;
+      let hasSrflxOrRelay = false;
 
       const finish = () => {
         if (finished) return;
@@ -529,10 +777,16 @@ export const CallProvider = ({ children }) => {
           finish();
         } else {
           hasCandidate = true;
+          const candStr = event.candidate.candidate || '';
+          if (candStr.includes('typ srflx') || candStr.includes('typ relay')) {
+            hasSrflxOrRelay = true;
+          }
           if (idleTimer) clearTimeout(idleTimer);
+          // Wait longer if we have only seen local host candidates so STUN srflx candidates arrive
+          const waitMs = hasSrflxOrRelay ? 800 : 1800;
           idleTimer = setTimeout(() => {
             if (hasCandidate) finish();
-          }, 800);
+          }, waitMs);
         }
       };
     });
@@ -549,12 +803,16 @@ export const CallProvider = ({ children }) => {
     }
 
     pc.ontrack = (event) => {
-      console.log('ontrack remote stream received');
+      console.log('ontrack remote stream received:', event.track?.kind);
       if (event.streams && event.streams[0]) {
         const remStream = event.streams[0];
         remoteStreamRef.current = remStream;
         setRemoteStream(remStream);
         setRemoteStreamURL(remStream.toURL());
+        if (event.track?.kind === 'video') {
+          // Force RTCView to re-bind when a video track is added to an existing audio stream
+          setRemoteVideoVersion((v) => v + 1);
+        }
       }
     };
 
@@ -577,6 +835,13 @@ export const CallProvider = ({ children }) => {
       return;
     }
 
+    const sessionId = ++callSessionIdRef.current;
+    isAnsweringRef.current = false;
+    callAcceptedRef.current = false;
+    activeCallRemoteIdRef.current = user._id;
+    launchedForIncomingCallRef.current = false;
+    handledPendingCallRef.current = false;
+    setHideAppDuringCall(false);
     cleanupStreams();
     setTargetUser(user);
     setCallType(type);
@@ -605,7 +870,15 @@ export const CallProvider = ({ children }) => {
     }
     const stream = await getLocalMediaStream(isVideo);
     if (!stream) {
-      resetCallState();
+      if (callSessionIdRef.current === sessionId) {
+        resetCallState();
+      }
+      return;
+    }
+    if (callSessionIdRef.current !== sessionId) {
+      try {
+        stream.getTracks().forEach((track) => track.stop());
+      } catch (_) {}
       return;
     }
     const pc = createPeerConnectionInstance(stream);
@@ -615,9 +888,11 @@ export const CallProvider = ({ children }) => {
         offerToReceiveAudio: true,
         offerToReceiveVideo: isVideo,
       });
+      if (callSessionIdRef.current !== sessionId || peerConnection.current !== pc) return;
       await pc.setLocalDescription(offer);
 
       const completeOffer = await waitForCompleteSdp(pc, 4000);
+      if (callSessionIdRef.current !== sessionId || peerConnection.current !== pc) return;
       if (!completeOffer?.sdp) {
         throw new Error('Failed to generate SDP offer');
       }
@@ -633,7 +908,9 @@ export const CallProvider = ({ children }) => {
       });
     } catch (err) {
       console.error('Error creating offer:', err);
-      resetCallState();
+      if (callSessionIdRef.current === sessionId) {
+        resetCallState();
+      }
     }
   };
 
@@ -660,7 +937,25 @@ export const CallProvider = ({ children }) => {
         }
       }
 
-      if (!mounted || !pending?.data) return;
+      if (!mounted || !pending?.data) {
+        // If native launched us for an incoming call but no pending action exists (expired/stale)
+        // and we didn't already accept/handle a pending call action on this launch,
+        // avoid leaving the screen stuck on the blank call backdrop.
+        if (mounted && launchedForIncomingCallRef.current && !handledPendingCallRef.current) {
+          launchedForIncomingCallRef.current = false;
+          setHideAppDuringCall(false);
+          if (Platform.OS === 'android' && AudioRouter?.closeAppAfterCall) {
+            AudioRouter.closeAppAfterCall().catch(() => {});
+          }
+        }
+        return;
+      }
+
+      // App was opened/woken up from closed or background state for this incoming call,
+      // so hide Chat/Home UI immediately and close the app once the call is rejected, ended, or timed out.
+      handledPendingCallRef.current = true;
+      launchedForIncomingCallRef.current = true;
+      setHideAppDuringCall(true);
 
       const { action, data } = pending;
       const callerId = data.callerId || data.roomId;
@@ -717,8 +1012,26 @@ export const CallProvider = ({ children }) => {
     };
 
     handlePending();
+    const appStateSub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') {
+        const syncCall = getSyncInitialCallData();
+        if (syncCall) {
+          launchedForIncomingCallRef.current = true;
+          handledPendingCallRef.current = true;
+          pendingCallerIdRef.current = syncCall.callerId;
+          setHideAppDuringCall(true);
+          setCall((prev) => (prev?.isReceivingCall && prev?.signal?.sdp ? prev : syncCall));
+          setCallType(syncCall.callType);
+        } else if (isNativeIncomingCallLaunch()) {
+          launchedForIncomingCallRef.current = true;
+          setHideAppDuringCall(true);
+        }
+        handlePending();
+      }
+    });
     return () => {
       mounted = false;
+      appStateSub.remove();
     };
   }, [socket]);
 
@@ -763,9 +1076,19 @@ export const CallProvider = ({ children }) => {
   // Complete WebRTC answer using a known SDP offer
   const answerWithOffer = async (callData) => {
     const targetId = callData?.callerId || callData?.from;
+    if (isAnsweringRef.current) {
+      console.log('Already answering call, ignoring duplicate trigger for:', targetId);
+      return;
+    }
+    const sessionId = ++callSessionIdRef.current;
+    isAnsweringRef.current = true;
+    callAcceptedRef.current = true;
+    activeCallRemoteIdRef.current = targetId;
+
     console.log('Answering call from:', targetId);
     stopRingtoneAndVibration();
     cancelCallNotification(targetId || callData?.roomId);
+    cleanupStreams();
     setIsCalling(false);
     setCallAccepted(true);
     setCall((prev) => ({ ...prev, ...callData, isReceivingCall: false }));
@@ -778,7 +1101,17 @@ export const CallProvider = ({ children }) => {
     }
     const stream = await getLocalMediaStream(isVideo);
     if (!stream) {
-      resetCallState();
+      isAnsweringRef.current = false;
+      if (callSessionIdRef.current === sessionId) {
+        resetCallState();
+      }
+      return;
+    }
+    if (callSessionIdRef.current !== sessionId) {
+      isAnsweringRef.current = false;
+      try {
+        stream.getTracks().forEach((track) => track.stop());
+      } catch (_) {}
       return;
     }
     const pc = createPeerConnectionInstance(stream);
@@ -789,11 +1122,14 @@ export const CallProvider = ({ children }) => {
         sdp: callData.signal.sdp,
       });
       await pc.setRemoteDescription(remoteDesc);
+      if (callSessionIdRef.current !== sessionId || peerConnection.current !== pc) return;
 
       const answer = await pc.createAnswer();
+      if (callSessionIdRef.current !== sessionId || peerConnection.current !== pc) return;
       await pc.setLocalDescription(answer);
 
       const completeAnswer = await waitForCompleteSdp(pc, 4000);
+      if (callSessionIdRef.current !== sessionId || peerConnection.current !== pc) return;
       if (!completeAnswer?.sdp) {
         throw new Error('Failed to generate SDP answer');
       }
@@ -806,7 +1142,13 @@ export const CallProvider = ({ children }) => {
       }
     } catch (err) {
       console.error('Error answering call:', err);
-      resetCallState();
+      if (callSessionIdRef.current === sessionId) {
+        resetCallState();
+      }
+    } finally {
+      if (callSessionIdRef.current === sessionId) {
+        isAnsweringRef.current = false;
+      }
     }
   };
   answerWithOfferRef.current = answerWithOffer;
@@ -881,18 +1223,22 @@ export const CallProvider = ({ children }) => {
   // End Active Call
   const endCall = () => {
     console.log('Ending active call');
-    const remoteId = targetUser?._id || call?.callerId || call?.from;
-    if (socket && remoteId) {
-      socket.emit('endCall', { to: remoteId });
-    }
-    if (socket && call?.from && call.from !== remoteId) {
-      socket.emit('endCall', { to: call.from });
-    }
-    if (isGroupCall && socket && groupCallRoom) {
-      socket.emit('leave-group-call', {
-        roomId: groupCallRoom,
-        userId: authUser?.user?._id,
-      });
+    if (isGroupCall && groupCallRoom) {
+      // In a multi-user / group call, only leave the room so everyone else continues talking
+      if (socket) {
+        socket.emit('leave-group-call', {
+          roomId: groupCallRoom,
+          userId: authUser?.user?._id,
+        });
+      }
+    } else {
+      const remoteId = targetUser?._id || call?.callerId || call?.from;
+      if (socket && remoteId) {
+        socket.emit('endCall', { to: remoteId });
+      }
+      if (socket && call?.from && call.from !== remoteId) {
+        socket.emit('endCall', { to: call.from });
+      }
     }
     resetCallState();
   };
@@ -904,6 +1250,125 @@ export const CallProvider = ({ children }) => {
         track.enabled = !track.enabled;
       });
       setIsMuted((prev) => !prev);
+    }
+  };
+
+  const upgradeCallToVideo = async (remoteId, shouldSendOffer = false) => {
+    const pc = peerConnection.current;
+    if (!pc) return false;
+    try {
+      if (Platform.OS === 'android') {
+        const granted = await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.CAMERA);
+        if (granted !== PermissionsAndroid.RESULTS.GRANTED) {
+          Toast.show({
+            type: 'error',
+            text1: 'Camera Permission Denied',
+            text2: 'Allow camera permission to switch to video call.',
+          });
+          return false;
+        }
+      }
+
+      const camStream = await mediaDevices.getUserMedia({
+        audio: false,
+        video: {
+          facingMode: 'user',
+          width: { min: 320, ideal: 640, max: 1280 },
+          height: { min: 240, ideal: 480, max: 720 },
+          frameRate: { min: 15, ideal: 30 },
+        },
+      });
+      const videoTrack = camStream.getVideoTracks()[0];
+      if (!videoTrack) return false;
+
+      if (localStreamRef.current) {
+        localStreamRef.current.addTrack(videoTrack);
+        setLocalStream(localStreamRef.current);
+        setLocalStreamURL(localStreamRef.current.toURL());
+      } else {
+        localStreamRef.current = camStream;
+        setLocalStream(camStream);
+        setLocalStreamURL(camStream.toURL());
+      }
+      // Force local RTCView PiP to re-bind the newly added video track
+      setLocalVideoVersion((v) => v + 1);
+
+      const existingVideoSender = pc.getSenders().find((s) => s.track?.kind === 'video');
+      if (existingVideoSender) {
+        await existingVideoSender.replaceTrack(videoTrack);
+      } else {
+        pc.addTrack(videoTrack, localStreamRef.current);
+      }
+
+      setCallType('video');
+      setIsCameraOff(false);
+      setIsSpeakerOn(true);
+      if (AudioRouter) {
+        AudioRouter.setSpeakerphoneOn(true).catch(() => {});
+      }
+
+      if (shouldSendOffer && remoteId && socketRef.current) {
+        const offer = await pc.createOffer({
+          offerToReceiveAudio: true,
+          offerToReceiveVideo: true,
+        });
+        await pc.setLocalDescription(offer);
+        const completeOffer = await waitForCompleteSdp(pc, 4000);
+        if (completeOffer?.sdp) {
+          socketRef.current.emit('renegotiate-offer', {
+            to: remoteId,
+            offer: completeOffer,
+          });
+        }
+      }
+      return true;
+    } catch (err) {
+      console.error('Error upgrading call to video:', err);
+      Toast.show({ type: 'error', text1: 'Could not start camera' });
+      return false;
+    }
+  };
+
+  const requestVideoSwitch = () => {
+    const remoteId =
+      targetUserRef.current?._id ||
+      activeCallRemoteIdRef.current ||
+      call?.callerId ||
+      call?.from;
+    if (!socketRef.current || !remoteId) return;
+    socketRef.current.emit('video-switch-request', {
+      to: remoteId,
+      fromName: authUser?.user?.name || 'User',
+    });
+    Toast.show({
+      type: 'info',
+      text1: 'Request Sent',
+      text2: 'Waiting for the other user to accept video call...',
+    });
+  };
+
+  const acceptVideoSwitch = async () => {
+    const req = incomingVideoSwitch;
+    setIncomingVideoSwitch(null);
+    if (!req?.from) return;
+    // Acceptor adds their camera track FIRST so it's included in the renegotiate-answer
+    const ok = await upgradeCallToVideo(req.from, false);
+    if (socketRef.current) {
+      socketRef.current.emit('video-switch-response', {
+        to: req.from,
+        accepted: ok,
+      });
+    }
+  };
+
+  const declineVideoSwitch = () => {
+    const req = incomingVideoSwitch;
+    setIncomingVideoSwitch(null);
+    if (req?.from && socketRef.current) {
+      socketRef.current.emit('video-switch-response', {
+        to: req.from,
+        accepted: false,
+      });
     }
   };
 
@@ -925,6 +1390,147 @@ export const CallProvider = ({ children }) => {
       });
       setIsFrontCamera((prev) => !prev);
     }
+  };
+
+  const emitScreenShareStatus = (isSharing) => {
+    if (!socketRef.current) return;
+    if (isGroupCallRef.current && groupCallRoom) {
+      socketRef.current.emit('screen-share-status', {
+        roomId: groupCallRoom,
+        isSharing,
+      });
+    } else {
+      const remoteId = targetUserRef.current?._id || activeCallRemoteIdRef.current || call?.callerId || call?.from;
+      if (remoteId) {
+        socketRef.current.emit('screen-share-status', { to: remoteId, isSharing });
+      }
+    }
+  };
+
+  const stopScreenShare = async () => {
+    cleanupScreenShareMedia();
+    setIsScreenSharing(false);
+    isScreenSharingRef.current = false;
+
+    const pc = peerConnection.current;
+    const camTrack = localStreamRef.current?.getVideoTracks?.()[0] || null;
+    if (pc) {
+      try {
+        const videoSender = pc.getSenders().find((s) => s.track?.kind === 'video');
+        if (videoSender) {
+          await videoSender.replaceTrack(camTrack);
+        }
+      } catch (err) {
+        console.error('Error restoring camera after screen share:', err);
+      }
+    }
+
+    if (localStreamRef.current) {
+      setLocalStreamURL(localStreamRef.current.toURL());
+    } else {
+      setLocalStreamURL(null);
+    }
+
+    emitScreenShareStatus(false);
+  };
+
+  const beginScreenCapture = async (entireScreenOnly = false) => {
+    const pc = peerConnection.current;
+    if (!pc) {
+      Toast.show({ type: 'error', text1: 'Not in an active call' });
+      return;
+    }
+
+    try {
+      const constraints =
+        Platform.OS === 'android'
+          ? {
+              android: {
+                createConfigForDefaultDisplay: entireScreenOnly,
+              },
+            }
+          : { video: true };
+
+      // react-native-webrtc automatically starts MediaProjectionService AFTER the user
+      // taps "START NOW" in the Android system dialog (when enableMediaProjectionService=true).
+      const screenStream = await mediaDevices.getDisplayMedia(constraints);
+      const screenVideoTrack = screenStream.getVideoTracks()[0];
+      if (!screenVideoTrack) {
+        cleanupScreenShareMedia();
+        Toast.show({ type: 'error', text1: 'Screen Share Failed' });
+        return;
+      }
+      // Keep the track enabled continuously so Android backgrounding never freezes the stream.
+      screenVideoTrack.enabled = true;
+      screenStreamRef.current = screenStream;
+
+      const videoSender = pc.getSenders().find((s) => s.track?.kind === 'video');
+      if (videoSender) {
+        await videoSender.replaceTrack(screenVideoTrack);
+      } else {
+        // Audio-only call: add screen video track and renegotiate
+        pc.addTrack(screenVideoTrack, screenStream);
+        const remoteId =
+          targetUserRef.current?._id ||
+          activeCallRemoteIdRef.current ||
+          call?.callerId ||
+          call?.from;
+        if (remoteId && socketRef.current) {
+          const offer = await pc.createOffer();
+          await pc.setLocalDescription(offer);
+          const completeOffer = await waitForCompleteSdp(pc, 4000);
+          if (completeOffer?.sdp) {
+            socketRef.current.emit('renegotiate-offer', { to: remoteId, offer: completeOffer });
+          }
+        }
+      }
+
+      setLocalStreamURL(screenStream.toURL());
+      screenVideoTrack.onended = () => {
+        stopScreenShare();
+      };
+
+      setIsScreenSharing(true);
+      isScreenSharingRef.current = true;
+      emitScreenShareStatus(true);
+
+      Toast.show({
+        type: 'success',
+        text1: 'Screen sharing started',
+      });
+    } catch (err) {
+      cleanupScreenShareMedia();
+      console.error('Error starting screen share:', err);
+      Toast.show({ type: 'info', text1: 'Screen share cancelled' });
+    }
+  };
+
+  const confirmScreenShare = async (entireScreenOnly = true) => {
+    setShowScreenSharePicker(false);
+    await beginScreenCapture(entireScreenOnly);
+  };
+
+  const cancelScreenSharePicker = () => {
+    setShowScreenSharePicker(false);
+  };
+
+  const startScreenShare = async () => {
+    if (isScreenSharingRef.current) {
+      await stopScreenShare();
+      return;
+    }
+
+    if (!peerConnection.current) {
+      Toast.show({ type: 'error', text1: 'Not in an active call' });
+      return;
+    }
+
+    if (Platform.OS === 'android') {
+      setShowScreenSharePicker(true);
+      return;
+    }
+
+    await beginScreenCapture(false);
   };
 
   const toggleSpeaker = async () => {
@@ -1042,6 +1648,7 @@ export const CallProvider = ({ children }) => {
         callDuration,
         formatDuration,
         isCallActive: isCalling || callAccepted || !!call.isReceivingCall,
+        hideAppDuringCall,
         isGroupCall,
         groupParticipants,
         participantCount,
@@ -1050,6 +1657,8 @@ export const CallProvider = ({ children }) => {
         remoteStream,
         localStreamURL,
         remoteStreamURL,
+        localVideoVersion,
+        remoteVideoVersion,
         initiateCall,
         answerCall,
         rejectCall,
@@ -1059,6 +1668,18 @@ export const CallProvider = ({ children }) => {
         toggleCamera,
         toggleSpeaker,
         toggleFrontCamera,
+        isScreenSharing,
+        remoteScreenSharing,
+        remoteSharingName,
+        showScreenSharePicker,
+        confirmScreenShare,
+        cancelScreenSharePicker,
+        incomingVideoSwitch,
+        requestVideoSwitch,
+        acceptVideoSwitch,
+        declineVideoSwitch,
+        startScreenShare,
+        stopScreenShare,
       }}
     >
       {children}
