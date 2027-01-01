@@ -1,14 +1,20 @@
 package com.chatapp
 
+import android.app.PictureInPictureParams
 import android.content.Intent
+import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
+import android.util.Rational
 import android.view.KeyEvent
 import android.view.WindowManager
 import com.facebook.react.ReactActivity
 import com.facebook.react.ReactActivityDelegate
+import com.facebook.react.ReactApplication
+import com.facebook.react.bridge.Arguments
 import com.facebook.react.defaults.DefaultNewArchitectureEntryPoint.fabricEnabled
 import com.facebook.react.defaults.DefaultReactActivityDelegate
+import com.facebook.react.modules.core.DeviceEventManagerModule
 
 class MainActivity : ReactActivity() {
 
@@ -25,6 +31,93 @@ class MainActivity : ReactActivity() {
 
     @Volatile
     var pendingCallData: Map<String, String>? = null
+
+    @Volatile
+    var isCallActiveForPip: Boolean = false
+
+    @Volatile
+    var isVideoCallForPip: Boolean = false
+
+    @Volatile
+    var isActivityInForeground: Boolean = false
+
+    @Volatile
+    var lastResumedAtMs: Long = 0L
+  }
+
+  private fun buildPipParams(isVideo: Boolean, autoEnter: Boolean): PictureInPictureParams? {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return null
+    val aspectRatio = if (isVideo) Rational(9, 16) else Rational(16, 9)
+    val builder = PictureInPictureParams.Builder()
+      .setAspectRatio(aspectRatio)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+      builder.setAutoEnterEnabled(autoEnter)
+    }
+    return builder.build()
+  }
+
+  fun updatePipParams() {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+      runOnUiThread {
+        try {
+          val params = buildPipParams(isVideoCallForPip, isCallActiveForPip)
+          if (params != null) {
+            setPictureInPictureParams(params)
+          }
+        } catch (_: Exception) {}
+      }
+    }
+  }
+
+  fun enterPipMode(): Boolean {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
+    return try {
+      val params = buildPipParams(isVideoCallForPip, isCallActiveForPip) ?: return false
+      enterPictureInPictureMode(params)
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  override fun onUserLeaveHint() {
+    super.onUserLeaveHint()
+    if (isCallActiveForPip && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      enterPipMode()
+    }
+  }
+
+  private fun emitPipState(inPipOrFloating: Boolean) {
+    try {
+      val reactContext = (application as? ReactApplication)
+        ?.reactHost
+        ?.currentReactContext
+      val payload = Arguments.createMap().apply {
+        putBoolean("isInPictureInPictureMode", inPipOrFloating)
+      }
+      reactContext
+        ?.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+        ?.emit("onPictureInPictureModeChanged", payload)
+    } catch (_: Exception) {}
+  }
+
+  override fun onPictureInPictureModeChanged(
+    isInPictureInPictureMode: Boolean,
+    newConfig: Configuration
+  ) {
+    super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+    val inFloating = isInPictureInPictureMode ||
+      (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInMultiWindowMode)
+    emitPipState(inFloating)
+  }
+
+  override fun onMultiWindowModeChanged(
+    isInMultiWindowMode: Boolean,
+    newConfig: Configuration
+  ) {
+    super.onMultiWindowModeChanged(isInMultiWindowMode, newConfig)
+    val inFloating = isInMultiWindowMode ||
+      (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && isInPictureInPictureMode)
+    emitPipState(inFloating)
   }
 
   private fun updateLaunchFlag(intent: Intent?) {
@@ -47,12 +140,11 @@ class MainActivity : ReactActivity() {
     }
   }
 
-  override fun onCreate(savedInstanceState: Bundle?) {
-    updateLaunchFlag(intent)
-    super.onCreate(savedInstanceState)
+  private fun applyLockScreenWindowFlags() {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
       setShowWhenLocked(true)
       setTurnScreenOn(true)
+      window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     } else {
       @Suppress("DEPRECATION")
       window.addFlags(
@@ -61,6 +153,12 @@ class MainActivity : ReactActivity() {
           WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
       )
     }
+  }
+
+  override fun onCreate(savedInstanceState: Bundle?) {
+    updateLaunchFlag(intent)
+    super.onCreate(savedInstanceState)
+    applyLockScreenWindowFlags()
   }
 
   override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -79,10 +177,24 @@ class MainActivity : ReactActivity() {
     return super.dispatchKeyEvent(event)
   }
 
+  override fun onResume() {
+    super.onResume()
+    isActivityInForeground = true
+    lastResumedAtMs = System.currentTimeMillis()
+  }
+
+  override fun onPause() {
+    isActivityInForeground = false
+    super.onPause()
+  }
+
   override fun onNewIntent(intent: Intent) {
     updateLaunchFlag(intent)
     super.onNewIntent(intent)
     setIntent(intent)
+    if (launchedForIncomingCall) {
+      applyLockScreenWindowFlags()
+    }
   }
 
   /**

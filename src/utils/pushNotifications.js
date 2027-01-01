@@ -106,29 +106,34 @@ export async function displayIncomingCallNotification(data = {}) {
         : `Incoming ${typeLabel} call`);
 
     // Play the device's actual looping phone ringtone instead of notification chime
-    let launchedFullScreen = false;
     if (Platform.OS === 'android') {
       NativeModules.AudioRouter?.playRingtone?.().catch(() => {});
-      // Attempt to launch the full-screen incoming call interface directly
-      if (AppState.currentState !== 'active') {
-        launchedFullScreen = !!(await NativeModules.AudioRouter?.launchIncomingCallScreen?.({
-          type: String(data.type || 'call'),
-          callerId: String(data.callerId || ''),
-          callerName: String(data.callerName || 'Unknown'),
-          callType: String(data.callType || 'audio'),
-          roomId: String(data.roomId || ''),
-        }).catch(() => false));
-      } else {
-        launchedFullScreen = true;
-      }
     }
 
-    // If the full-screen call interface is already active or was launched directly,
-    // skip posting the duplicate heads-up notification banner on top of it.
-    if (launchedFullScreen) {
+    // If the app is already active in the foreground, CallModal handles the incoming UI.
+    if (AppState.currentState === 'active') {
       return;
     }
 
+    // Try to launch ONLY the full-screen incoming call interface directly (no banner).
+    // Native launchIncomingCallScreen() waits and verifies MainActivity actually resumed;
+    // it only returns true when the incoming call screen really opened on screen.
+    if (Platform.OS === 'android') {
+      const launchedFullScreen = !!(await NativeModules.AudioRouter?.launchIncomingCallScreen?.({
+        type: String(data.type || 'call'),
+        callerId: String(data.callerId || ''),
+        callerName: String(data.callerName || 'Unknown'),
+        callType: String(data.callType || 'audio'),
+        roomId: String(data.roomId || ''),
+      }).catch(() => false));
+
+      if (launchedFullScreen) {
+        return;
+      }
+    }
+
+    // Fallback only if Android blocked the direct launch (e.g. locked screen / OEM block):
+    // post a Notifee fullScreenAction notification so the incoming call screen can still wake up.
     await notifee.displayNotification({
       id: `call-${callId}`,
       title,
